@@ -1,6 +1,6 @@
 import { createFileRoute } from '@tanstack/react-router';
 import { DEFAULT_CONFIG, fetchChannels, formatIST, normalizeChannels } from '@/lib/iptv-engine';
-import { fetchWithOptionalRelay, getIndianProxyList } from '@/lib/indian-proxy';
+import { debugIndianTunnel, fetchWithOptionalRelay, getIndianProxyList } from '@/lib/indian-proxy';
 import {
   alignAvWindows,
   decryptCencMedia,
@@ -195,6 +195,11 @@ export const Route = createFileRoute('/api/mblive')({
           'User-Agent': 'Premium Plugx',
           ...(ch?.cookie ? { Cookie: ch.cookie } : {}),
         };
+
+        if (action === 'debug_tunnel' && ch) {
+          const d = await debugIndianTunnel(ch.url, hdrs, via !== 'auto' ? via : '20.235.56.94:8080');
+          return Response.json(d, { headers: corsHeaders() });
+        }
 
         if (action === 'hls' && ch) {
           const track = getParam(reqUrl, 'track');

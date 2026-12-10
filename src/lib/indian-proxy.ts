@@ -460,6 +460,65 @@ export async function fetchWithOptionalRelay(
   return direct;
 }
 
+export async function debugIndianTunnel(url: string, headers: Record<string, string>, proxyAddr: string) {
+  const steps: string[] = [];
+  const t0 = Date.now();
+  try {
+    const targetUrl = new URL(url);
+    const [proxyHost, portStr] = proxyAddr.split(':');
+    const proxyPort = Number(portStr || 8080);
+    const modName = 'cloudflare:' + 'sockets';
+    let cfSockets: any = null;
+    try {
+      cfSockets = await import(/* @vite-ignore */ modName);
+      steps.push(`cfSockets keys=${Object.keys(cfSockets || {}).join(',')}`);
+    } catch (e: any) {
+      steps.push(`cfSockets import err=${e?.message || e}`);
+    }
+
+    if (cfSockets && typeof cfSockets.connect === 'function') {
+      const sock = cfSockets.connect(
+        { hostname: proxyHost, port: proxyPort },
+        { secureTransport: 'starttls', allowHalfOpen: false },
+      );
+      try {
+        const w1 = sock.writable.getWriter();
+        await w1.write(
+          new TextEncoder().encode(
+            `CONNECT ${targetUrl.hostname}:443 HTTP/1.1\r\nHost: ${targetUrl.hostname}:443\r\nProxy-Connection: Keep-Alive\r\n\r\n`,
+          ),
+        );
+        w1.releaseLock();
+        steps.push(`CONNECT written (${Date.now() - t0}ms)`);
+        const r1 = sock.readable.getReader();
+        const connRaw = await readUntilHeaders(r1, 5000);
+        r1.releaseLock();
+        steps.push(`CONNECT resp=${new TextDecoder().decode(connRaw).split('\r\n')[0]} (${Date.now() - t0}ms)`);
+        const ioSock = sock.startTls({ expectedServerHostname: targetUrl.hostname });
+        steps.push(`startTls called (${Date.now() - t0}ms)`);
+        const w2 = ioSock.writable.getWriter();
+        await w2.write(buildHttpRequestBytes(targetUrl, headers));
+        w2.releaseLock();
+        const r2 = ioSock.readable.getReader();
+        const rawResp = await readAllBytes(r2, 5000);
+        r2.releaseLock();
+        const parsed = parseHttpResponse(rawResp);
+        steps.push(`HTTP=${parsed.status} bodyLen=${parsed.body.length} (${Date.now() - t0}ms)`);
+        return { ok: true, steps };
+      } catch (e: any) {
+        steps.push(`cfSockets runtime err=${e?.message || e}`);
+        try { await sock.close(); } catch {}
+      }
+    }
+    const res = await tunnelHttpsViaProxy(targetUrl, headers, proxyAddr, 6000);
+    steps.push(`fallback ok HTTP=${res.status} len=${res.body.length}`);
+    return { ok: true, steps };
+  } catch (e: any) {
+    steps.push(`fatal=${e?.message || e} (${Date.now() - t0}ms)`);
+    return { ok: false, steps };
+  }
+}
+
 export function getHealthyIndianCache() {
   return healthyIndianCache;
 }
