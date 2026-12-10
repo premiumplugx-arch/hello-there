@@ -484,11 +484,6 @@ async function fetchViaIndianTunnelPool(
   const targetUrl = new URL(url);
   const now = Date.now();
   const cachedIps = healthyIndianCache.filter((x) => now - x.at < 10 * 60_000).map((x) => x.ip);
-  const poolIps = await getIndianProxyList(false);
-  const baseOrder = [...cachedIps, ...poolIps.filter((x) => !cachedIps.includes(x))];
-  const candidates = pinnedIp
-    ? [pinnedIp, ...baseOrder.filter((x) => x !== pinnedIp)]
-    : baseOrder;
 
   const tryBatch = async (batch: string[], timeoutMs: number): Promise<Response | null> => {
     if (!batch.length) return null;
@@ -512,13 +507,21 @@ async function fetchViaIndianTunnelPool(
     }
   };
 
-  if (pinnedIp || cachedIps.length) {
-    const fast = await tryBatch(candidates.slice(0, 4), 6000);
-    if (fast) return fast;
-  }
+  // Phase 1: Instant zero-GitHub-wait batch using pinned + warm + curated Indian proxies
+  const instantSet = new Set<string>([
+    ...(pinnedIp ? [pinnedIp] : []),
+    ...cachedIps,
+    ...CURATED_INDIAN_PROXIES.slice(0, 4),
+  ]);
+  const instantBatch = Array.from(instantSet);
+  const fast = await tryBatch(instantBatch.slice(0, 4), 5000);
+  if (fast) return fast;
 
-  for (let i = 0; i < Math.min(candidates.length, 90); i += 18) {
-    const hit = await tryBatch(candidates.slice(i, i + 18), 5500);
+  // Phase 2: Full Indian pool only if curated seeds failed
+  const poolIps = await getIndianProxyList(false);
+  const rest = poolIps.filter((x) => !instantSet.has(x));
+  for (let i = 0; i < Math.min(rest.length, 72); i += 18) {
+    const hit = await tryBatch(rest.slice(i, i + 18), 5000);
     if (hit) return hit;
   }
   return null;

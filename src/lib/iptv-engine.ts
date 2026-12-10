@@ -269,12 +269,12 @@ let memoryCache: {
   timestamp: number;
 } | null = null;
 
-async function readEdgeFeedCache(cacheKey: string): Promise<{ data: RawChannel[]; timestamp: number } | null> {
+async function readEdgeFeedCache(cacheKey: string, origin = 'https://cache.plugx.internal'): Promise<{ data: RawChannel[]; timestamp: number } | null> {
   try {
     const cacheStorage = (globalThis as { caches?: { default?: Cache } }).caches;
     const edgeCache = cacheStorage?.default;
     if (!edgeCache) return null;
-    const req = new Request(`https://cache.plugx.internal/feed/${encodeURIComponent(cacheKey)}`);
+    const req = new Request(`${origin}/__plugx_cache/feed?k=${encodeURIComponent(cacheKey)}`);
     const hit = await edgeCache.match(req);
     if (!hit) return null;
     const parsed = (await hit.json()) as { data?: RawChannel[]; timestamp?: number };
@@ -285,12 +285,18 @@ async function readEdgeFeedCache(cacheKey: string): Promise<{ data: RawChannel[]
   return null;
 }
 
-async function writeEdgeFeedCache(cacheKey: string, data: RawChannel[], timestamp: number, ttlSec: number): Promise<void> {
+async function writeEdgeFeedCache(
+  cacheKey: string,
+  data: RawChannel[],
+  timestamp: number,
+  ttlSec: number,
+  origin = 'https://cache.plugx.internal',
+): Promise<void> {
   try {
     const cacheStorage = (globalThis as { caches?: { default?: Cache } }).caches;
     const edgeCache = cacheStorage?.default;
     if (!edgeCache) return;
-    const req = new Request(`https://cache.plugx.internal/feed/${encodeURIComponent(cacheKey)}`);
+    const req = new Request(`${origin}/__plugx_cache/feed?k=${encodeURIComponent(cacheKey)}`);
     const resp = new Response(JSON.stringify({ data, timestamp }), {
       headers: {
         'Content-Type': 'application/json',
@@ -307,6 +313,7 @@ async function writeEdgeFeedCache(cacheKey: string, data: RawChannel[], timestam
 export async function fetchChannels(
   config: EngineConfig = DEFAULT_CONFIG,
   forceRefresh = false,
+  edgeOrigin = 'https://cache.plugx.internal',
 ): Promise<{
   channels: RawChannel[];
   source: 'live' | 'cache' | 'stale-cache' | 'live-forced' | 'none';
@@ -330,7 +337,7 @@ export async function fetchChannels(
 
   // Check shared Cloudflare Edge Cache across Worker isolates
   if (!forceRefresh) {
-    const edgeHit = await readEdgeFeedCache(cacheKey);
+    const edgeHit = await readEdgeFeedCache(cacheKey, edgeOrigin);
     if (edgeHit) {
       const age = now - edgeHit.timestamp;
       const cookieExp = payloadCookieExpiry(edgeHit.data, config.cookieTtl);
@@ -367,7 +374,7 @@ export async function fetchChannels(
             data: json as RawChannel[],
             timestamp: now,
           };
-          await writeEdgeFeedCache(cacheKey, json as RawChannel[], now, config.cacheTtl);
+          await writeEdgeFeedCache(cacheKey, json as RawChannel[], now, config.cacheTtl, edgeOrigin);
           return {
             channels: json as RawChannel[],
             source: forceRefresh ? 'live-forced' : 'live',
