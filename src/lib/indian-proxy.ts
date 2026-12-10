@@ -17,13 +17,13 @@ export const GEONODE_IN_API =
 
 export const CURATED_INDIAN_PROXIES = [
   '20.235.56.94:8080',
-  '103.103.8.222:8080',
   '103.178.176.9:8080',
+  '103.103.8.222:8080',
+  'socks5://47.247.129.142:1080',
   '103.179.46.49:6789',
   '106.51.185.233:8080',
   '103.244.243.155:3128',
   '103.163.244.105:83',
-  '45.127.56.194:83',
 ] as const;
 
 let cachedProxyPool: { list: string[]; at: number } = { list: [], at: 0 };
@@ -446,12 +446,120 @@ async function connectTlsViaProxy(
   });
 }
 
+function parseProxySpec(proxyAddr: string): { isSocks5: boolean; host: string; port: number } {
+  const isSocks5 = /^socks5h?:\/\//i.test(proxyAddr) || /:1080$/i.test(proxyAddr);
+  const clean = proxyAddr.replace(/^(?:https?|socks5h?):\/\//i, '');
+  const [host = '', portStr = '8080'] = clean.split(':');
+  return { isSocks5, host, port: Number(portStr || 8080) };
+}
+
+/**
+ * Native SOCKS5 (no-auth, domain ATYP=0x03) -> plain HTTP/1.1 port 80 over raw TCP (`cloudflare:sockets` or `node:net`).
+ */
+async function socks5PlainViaProxy(
+  targetUrl: URL,
+  reqHeaders: Record<string, string>,
+  proxyAddr: string,
+  timeoutMs = 7500,
+): Promise<{ status: number; headers: Headers; body: Uint8Array }> {
+  const { host: proxyHost, port: proxyPort } = parseProxySpec(proxyAddr);
+  if (!proxyHost || !proxyPort) throw new Error('Invalid SOCKS5 proxy');
+
+  const hostBytes = new TextEncoder().encode(targetUrl.hostname);
+  const targetPort = 80;
+  const greeting = new Uint8Array([0x05, 0x01, 0x00]);
+  const connectReq = new Uint8Array(4 + 1 + hostBytes.length + 2);
+  connectReq[0] = 0x05;
+  connectReq[1] = 0x01; // CONNECT
+  connectReq[2] = 0x00;
+  connectReq[3] = 0x03; // DOMAINNAME
+  connectReq[4] = hostBytes.length;
+  connectReq.set(hostBytes, 5);
+  connectReq[5 + hostBytes.length] = (targetPort >> 8) & 0xff;
+  connectReq[6 + hostBytes.length] = targetPort & 0xff;
+
+  const httpPayload = buildOriginHttpRequest(targetUrl, reqHeaders);
+
+  let cfErrMsg = '';
+  try {
+    const modName = 'cloudflare:' + 'sockets';
+    const cfSockets = (await import(/* @vite-ignore */ modName)) as {
+      connect: (addr: { hostname: string; port: number }) => any;
+    };
+    if (typeof cfSockets?.connect === 'function') {
+      const sock = cfSockets.connect({ hostname: proxyHost, port: proxyPort });
+      try {
+        const w = sock.writable.getWriter();
+        const r = sock.readable.getReader();
+        await w.write(greeting);
+        const gRes = await Promise.race([
+          r.read(),
+          new Promise<ReadableStreamReadResult<Uint8Array>>((_, rej) => setTimeout(() => rej(new Error('SOCKS5 greet timeout')), 4000)),
+        ]);
+        if (!gRes.value || gRes.value[0] !== 0x05 || gRes.value[1] !== 0x00) {
+          throw new Error('SOCKS5 auth rejected');
+        }
+        await w.write(connectReq);
+        const cRes = await Promise.race([
+          r.read(),
+          new Promise<ReadableStreamReadResult<Uint8Array>>((_, rej) => setTimeout(() => rej(new Error('SOCKS5 connect timeout')), 4000)),
+        ]);
+        if (!cRes.value || cRes.value[0] !== 0x05 || cRes.value[1] !== 0x00) {
+          throw new Error(`SOCKS5 connect status=${cRes.value?.[1] ?? 'eof'}`);
+        }
+        await w.write(httpPayload);
+        w.releaseLock();
+        const raw = await readAllBytes(r, timeoutMs);
+        r.releaseLock();
+        try { await sock.close(); } catch {}
+        return parseHttpResponse(raw);
+      } catch (e: any) {
+        try { await sock.close(); } catch {}
+        cfErrMsg = String(e?.message || e);
+        throw new Error(`cfSocks5: ${cfErrMsg}`);
+      }
+    }
+  } catch (e: any) {
+    if (cfErrMsg) throw e;
+  }
+
+  const netMod = await import(/* @vite-ignore */ 'node:' + 'net');
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { rawSocket.destroy(); reject(new Error('Node SOCKS5 timeout')); }, timeoutMs);
+    const rawSocket = netMod.connect({ host: proxyHost, port: proxyPort }, () => rawSocket.write(greeting));
+    let stage = 0;
+    const chunks: Buffer[] = [];
+    rawSocket.on('data', (c: Buffer) => {
+      if (stage === 0) {
+        if (c[0] !== 0x05 || c[1] !== 0x00) { clearTimeout(timer); rawSocket.destroy(); reject(new Error('Node SOCKS5 auth failed')); return; }
+        stage = 1;
+        rawSocket.write(connectReq);
+      } else if (stage === 1) {
+        if (c[0] !== 0x05 || c[1] !== 0x00) { clearTimeout(timer); rawSocket.destroy(); reject(new Error(`Node SOCKS5 connect failed: ${c[1]}`)); return; }
+        stage = 2;
+        rawSocket.write(httpPayload);
+      } else {
+        chunks.push(c);
+      }
+    });
+    rawSocket.once('end', () => {
+      clearTimeout(timer);
+      try { resolve(parseHttpResponse(new Uint8Array(Buffer.concat(chunks)))); } catch (e) { reject(e); }
+    });
+    rawSocket.once('error', (err: Error) => { clearTimeout(timer); reject(err); });
+  });
+}
+
 async function proxyFetchSingle(
   targetUrl: URL,
   reqHeaders: Record<string, string>,
   proxyAddr: string,
   timeoutMs: number,
 ): Promise<{ status: number; headers: Headers; body: Uint8Array }> {
+  const spec = parseProxySpec(proxyAddr);
+  if (spec.isSocks5) {
+    return socks5PlainViaProxy(targetUrl, reqHeaders, proxyAddr, Math.max(timeoutMs, 8000));
+  }
   // Try fast zero-TLS plain HTTP forward proxy first (works cleanly on JioTV & bypasses workerd #6903)
   try {
     const plain = await plainForwardViaProxy(targetUrl, reqHeaders, proxyAddr, timeoutMs);
@@ -548,7 +656,7 @@ export async function fetchWithOptionalRelay(
     return fetch(url, { headers });
   }
 
-  if (via && /^\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}$/.test(via)) {
+  if (via && /^(?:socks5h?:\/\/)?\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}$/i.test(via)) {
     const tunneled = await fetchViaIndianTunnelPool(url, headers, via);
     if (tunneled) return tunneled;
     return fetch(url, { headers });
