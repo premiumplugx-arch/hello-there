@@ -559,5 +559,65 @@ export async function decryptCencMedia(bin: Uint8Array, keyHex: string): Promise
       }
     }
   }
-  return out;
+  return stripMoofEncryptionBoxes(out);
+}
+
+function writeI32(b: Uint8Array, o: number, val: number): void {
+  b[o] = (val >>> 24) & 0xff;
+  b[o + 1] = (val >>> 16) & 0xff;
+  b[o + 2] = (val >>> 8) & 0xff;
+  b[o + 3] = val & 0xff;
+}
+
+/**
+ * Strip `sidx` and `moof -> traf -> (saiz | saio | senc)` from decrypted segments
+ * and shrink `trun.data_offset` accordingly so MSE & VLC treat the fMP4 as pure unencrypted media.
+ */
+function stripMoofEncryptionBoxes(b: Uint8Array): Uint8Array {
+  const topBoxes = iterBoxes(b, 0, b.length);
+  const parts: Uint8Array[] = [];
+
+  for (const top of topBoxes) {
+    if (top.type === 'sidx') continue; // sidx referenced_size assumed old moof size
+    if (top.type !== 'moof') {
+      parts.push(b.subarray(top.start, top.end));
+      continue;
+    }
+
+    const oldMoofSize = top.end - top.start;
+    const moofChildren: Uint8Array[] = [];
+    for (const mb of iterBoxes(b, top.payload, top.end)) {
+      if (mb.type !== 'traf') {
+        moofChildren.push(b.subarray(mb.start, mb.end));
+        continue;
+      }
+      const trafChildren: Uint8Array[] = [];
+      for (const tb of iterBoxes(b, mb.payload, mb.end)) {
+        if (tb.type === 'saiz' || tb.type === 'saio' || tb.type === 'senc') continue;
+        trafChildren.push(b.subarray(tb.start, tb.end));
+      }
+      moofChildren.push(packBox('traf', concatBytes(trafChildren)));
+    }
+
+    const cleanMoof = packBox('moof', concatBytes(moofChildren));
+    const removed = oldMoofSize - cleanMoof.length;
+    if (removed > 0) {
+      // Shift every trun.data_offset inside cleanMoof earlier by `removed`
+      const mBoxes = iterBoxes(cleanMoof, 8, cleanMoof.length);
+      for (const mb of mBoxes) {
+        if (mb.type !== 'traf') continue;
+        for (const tb of iterBoxes(cleanMoof, mb.payload, mb.end)) {
+          if (tb.type !== 'trun') continue;
+          const flags = readU32(cleanMoof, tb.payload) & 0x00ffffff;
+          if (flags & 0x01) {
+            const u = readU32(cleanMoof, tb.payload + 8);
+            const curOff = u >= 0x80000000 ? u - 0x100000000 : u;
+            writeI32(cleanMoof, tb.payload + 8, curOff - removed);
+          }
+        }
+      }
+    }
+    parts.push(cleanMoof);
+  }
+  return concatBytes(parts);
 }

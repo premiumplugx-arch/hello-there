@@ -129,6 +129,7 @@ export function JioTVMBLive({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<any>(null);
   const shakaRef = useRef<any>(null);
+  const playNonceRef = useRef<number>(0);
 
   const activeBase = useMemo(() => {
     if (backendMode === 'php') return phpUrl.replace(/\/+$/, '');
@@ -217,8 +218,8 @@ export function JioTVMBLive({
     };
   };
 
-  const playChannel = async (ch: JioMBChannel) => {
-    setActiveChannel(ch);
+  const startPlayback = async (ch: JioMBChannel) => {
+    const nonce = ++playNonceRef.current;
     cleanupPlayers();
     const video = videoRef.current;
     if (!video) return;
@@ -232,8 +233,9 @@ export function JioTVMBLive({
           'https://cdnjs.cloudflare.com/ajax/libs/shaka-player/4.11.2/shaka-player.compiled.js',
           'shaka',
         );
+        if (playNonceRef.current !== nonce || !videoRef.current) return;
         const player = new shaka.Player();
-        await player.attach(video);
+        await player.attach(videoRef.current);
         shakaRef.current = player;
 
         if (ch.clearkey) {
@@ -245,10 +247,13 @@ export function JioTVMBLive({
           player.configure({ drm: { clearKeys } });
         }
         await player.load(urls.dashProxy);
+        if (playNonceRef.current !== nonce) return;
         setPlayerStatus(`DASH ClearKey Live • ${ch.name}`);
-        video.play().catch(() => {});
+        videoRef.current?.play().catch(() => {});
       } catch (err: any) {
-        setPlayerStatus(`DASH Error: ${err?.message || err?.code || 'Playback failed'}`);
+        if (playNonceRef.current === nonce) {
+          setPlayerStatus(`DASH Error: ${err?.message || err?.code || 'Playback failed'}`);
+        }
       }
       return;
     }
@@ -256,32 +261,43 @@ export function JioTVMBLive({
     setPlayerStatus(`Loading Clear-HLS .m3u8 (${ch.name})...`);
     try {
       const Hls = await loadScriptOnce('https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.17/hls.min.js', 'Hls');
+      if (playNonceRef.current !== nonce || !videoRef.current) return;
       if (Hls && Hls.isSupported()) {
-        const hls = new Hls({ lowLatencyMode: true, liveSyncDurationCount: 3 });
+        const hls = new Hls({
+          enableWorker: true,
+          lowLatencyMode: false,
+          liveSyncDurationCount: 3,
+          manifestLoadingTimeOut: 30000,
+          fragLoadingTimeOut: 30000,
+        });
         hlsRef.current = hls;
         hls.loadSource(urls.hls);
-        hls.attachMedia(video);
+        hls.attachMedia(videoRef.current);
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           setPlayerStatus(`Clear-HLS Live • ${ch.name}`);
-          video.play().catch(() => {});
+          videoRef.current?.play().catch(() => {});
         });
         hls.on(Hls.Events.ERROR, (_: any, data: any) => {
           if (data?.fatal) setPlayerStatus(`HLS Error: ${String(data.details)}`);
         });
-      } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-        video.src = urls.hls;
-        video.play().catch(() => {});
+      } else if (videoRef.current.canPlayType('application/vnd.apple.mpegurl')) {
+        videoRef.current.src = urls.hls;
+        videoRef.current.play().catch(() => {});
         setPlayerStatus(`Native HLS • ${ch.name}`);
       }
     } catch (err: any) {
-      setPlayerStatus(`HLS Loader Error: ${err?.message || String(err)}`);
+      if (playNonceRef.current === nonce) {
+        setPlayerStatus(`HLS Loader Error: ${err?.message || String(err)}`);
+      }
     }
   };
 
   useEffect(() => {
-    if (activeChannel) void playChannel(activeChannel);
+    if (activeChannel) {
+      void startPlayback(activeChannel);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [engine, viaMode]);
+  }, [activeChannel, engine, viaMode]);
 
   const toggleFav = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -584,7 +600,7 @@ export function JioTVMBLive({
           return (
             <div
               key={ch.id}
-              onClick={() => void playChannel(ch)}
+              onClick={() => setActiveChannel(ch)}
               className="group relative flex cursor-pointer items-center gap-3 rounded-xl border border-slate-800 bg-slate-900/70 p-3 transition hover:border-sky-500/60"
             >
               <img
