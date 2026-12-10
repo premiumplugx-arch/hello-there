@@ -10,12 +10,18 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as ApiMbliveRouteImport } from './routes/api/mblive'
 import { Route as ApiPlaylistRouteImport } from './routes/api/playlist'
 import { Route as ApiPublicPlaylistRouteImport } from './routes/api/public/playlist'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiMbliveRoute = ApiMbliveRouteImport.update({
+  id: '/api/mblive',
+  path: '/api/mblive',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiPlaylistRoute = ApiPlaylistRouteImport.update({
@@ -31,30 +37,35 @@ const ApiPublicPlaylistRoute = ApiPublicPlaylistRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/api/mblive': typeof ApiMbliveRoute
   '/api/playlist': typeof ApiPlaylistRoute
   '/api/public/playlist': typeof ApiPublicPlaylistRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/api/mblive': typeof ApiMbliveRoute
   '/api/playlist': typeof ApiPlaylistRoute
   '/api/public/playlist': typeof ApiPublicPlaylistRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/api/mblive': typeof ApiMbliveRoute
   '/api/playlist': typeof ApiPlaylistRoute
   '/api/public/playlist': typeof ApiPublicPlaylistRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/api/playlist' | '/api/public/playlist'
+  fullPaths: '/' | '/api/mblive' | '/api/playlist' | '/api/public/playlist'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/api/playlist' | '/api/public/playlist'
-  id: '__root__' | '/' | '/api/playlist' | '/api/public/playlist'
+  to: '/' | '/api/mblive' | '/api/playlist' | '/api/public/playlist'
+  id:
+    '__root__' | '/' | '/api/mblive' | '/api/playlist' | '/api/public/playlist'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  ApiMbliveRoute: typeof ApiMbliveRoute
   ApiPlaylistRoute: typeof ApiPlaylistRoute
   ApiPublicPlaylistRoute: typeof ApiPublicPlaylistRoute
 }
@@ -66,6 +77,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/mblive': {
+      id: '/api/mblive'
+      path: '/api/mblive'
+      fullPath: '/api/mblive'
+      preLoaderRoute: typeof ApiMbliveRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/playlist': {
@@ -87,6 +105,7 @@ declare module '@tanstack/react-router' {
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  ApiMbliveRoute: ApiMbliveRoute,
   ApiPlaylistRoute: ApiPlaylistRoute,
   ApiPublicPlaylistRoute: ApiPublicPlaylistRoute,
 }

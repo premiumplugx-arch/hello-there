@@ -19,9 +19,9 @@ import {
 } from './m3u-builder';
 
 export const DEFAULT_CONFIG: EngineConfig = {
-  apis: ['https://stbpllive.bmera5952.workers.dev/'],
-  cacheTtl: 300,
-  staleTtl: 900,
+  apis: ['https://premiumplugx.com/notimp/shoebpl.php'],
+  cacheTtl: 1800,
+  staleTtl: 14400,
   refreshSkew: 30,
   cookieTtl: 21600,
   brand: 'Premium Plug X',
@@ -300,7 +300,7 @@ export async function fetchChannels(
   for (const api of config.apis) {
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 20000);
+      const timeout = setTimeout(() => controller.abort(), 65000);
       const res = await fetch(api, {
         signal: controller.signal,
         headers: {

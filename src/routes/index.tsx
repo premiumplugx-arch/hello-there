@@ -2,6 +2,7 @@ import { createFileRoute } from '@tanstack/react-router';
 import { useState, useEffect } from 'react';
 import { NormalizedChannel, EngineHealth } from '@/lib/types';
 import { ChannelList } from '@/components/ChannelList';
+import { JioTVMBLive } from '@/components/JioTVMBLive';
 
 export const Route = createFileRoute('/')({
   head: () => ({
@@ -32,6 +33,7 @@ function Index() {
   const [selectedGroup, setSelectedGroup] = useState('');
   const [uaOverride, setUaOverride] = useState('shoebbro');
   const [copiedLink, setCopiedLink] = useState(false);
+  const [studioTab, setStudioTab] = useState<'mblive' | 'playlist'>('mblive');
 
   const apiEndpoint = typeof window !== 'undefined' ? window.location.origin + '/api/playlist' : '/api/playlist';
 
@@ -98,6 +100,33 @@ function Index() {
 
       {/* Main Body */}
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 flex-1 w-full space-y-8">
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={() => setStudioTab('mblive')}
+            className={`px-4 py-2 rounded-xl text-xs font-semibold transition ${
+              studioTab === 'mblive'
+                ? 'bg-primary text-primary-foreground shadow-sm'
+                : 'bg-card border border-border text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            JioTV MB Live Studio (HLS + DASH + Indian IP)
+          </button>
+          <button
+            onClick={() => setStudioTab('playlist')}
+            className={`px-4 py-2 rounded-xl text-xs font-semibold transition ${
+              studioTab === 'playlist'
+                ? 'bg-primary text-primary-foreground shadow-sm'
+                : 'bg-card border border-border text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            Classic STB Playlist Generator (/api/playlist)
+          </button>
+        </div>
+
+        {studioTab === 'mblive' ? (
+          <JioTVMBLive />
+        ) : (
+          <>
         {/* Quick Stats Banner */}
         {health && (
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
@@ -228,6 +257,8 @@ function Index() {
             <ChannelList channels={channels} onSelectChannel={setSelectedChannel} />
           )}
         </section>
+          </>
+        )}
       </div>
 
       {/* Modal / Channel Info Drawer */}
