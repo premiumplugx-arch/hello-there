@@ -227,15 +227,56 @@ async function readUntilHeaders(reader: ReadableStreamDefaultReader<Uint8Array>,
 async function readAllBytes(reader: ReadableStreamDefaultReader<Uint8Array>, timeoutMs: number): Promise<Uint8Array> {
   const chunks: Uint8Array[] = [];
   const deadline = Date.now() + timeoutMs;
+  let totalLen = 0;
+  let hdrEnd = -1;
+  let expectedTotal = -1;
+  let isChunked = false;
+
   while (Date.now() < deadline) {
     const remaining = Math.max(200, deadline - Date.now());
-    const readRes = await Promise.race([
-      reader.read(),
-      new Promise<{ value: undefined; done: true }>((_, rej) =>
-        setTimeout(() => rej(new Error('Socket read timeout')), remaining),
-      ),
-    ]);
-    if (readRes.value) chunks.push(readRes.value);
+    let readRes: ReadableStreamReadResult<Uint8Array>;
+    try {
+      readRes = await Promise.race([
+        reader.read(),
+        new Promise<ReadableStreamReadResult<Uint8Array>>((_, rej) =>
+          setTimeout(() => rej(new Error('Socket read timeout')), remaining),
+        ),
+      ]);
+    } catch (e) {
+      // If we already received full headers + body before idle close timeout, return what we have!
+      if (hdrEnd >= 0 && totalLen > hdrEnd + 4) {
+        return concatUint8(chunks);
+      }
+      throw e;
+    }
+
+    if (readRes.value) {
+      chunks.push(readRes.value);
+      totalLen += readRes.value.length;
+
+      if (hdrEnd < 0) {
+        const merged = concatUint8(chunks);
+        hdrEnd = findHeaderEnd(merged);
+        if (hdrEnd >= 0) {
+          const hdrTxt = new TextDecoder().decode(merged.subarray(0, hdrEnd));
+          const clM = /^content-length:\s*(\d+)/im.exec(hdrTxt);
+          if (clM?.[1]) expectedTotal = hdrEnd + 4 + Number(clM[1]);
+          isChunked = /^transfer-encoding:.*chunked/im.test(hdrTxt);
+        }
+      }
+
+      if (expectedTotal > 0 && totalLen >= expectedTotal) {
+        break;
+      }
+      if (isChunked && hdrEnd >= 0) {
+        const merged = concatUint8(chunks);
+        const tail = merged.subarray(Math.max(hdrEnd + 4, merged.length - 12));
+        const tailStr = new TextDecoder().decode(tail);
+        if (tailStr.endsWith('\r\n0\r\n\r\n') || tailStr === '0\r\n\r\n') {
+          break;
+        }
+      }
+    }
     if (readRes.done) break;
   }
   return concatUint8(chunks);
@@ -443,9 +484,11 @@ async function fetchViaIndianTunnelPool(
   const targetUrl = new URL(url);
   const now = Date.now();
   const cachedIps = healthyIndianCache.filter((x) => now - x.at < 10 * 60_000).map((x) => x.ip);
+  const poolIps = await getIndianProxyList(false);
+  const baseOrder = [...cachedIps, ...poolIps.filter((x) => !cachedIps.includes(x))];
   const candidates = pinnedIp
-    ? [pinnedIp, ...cachedIps.filter((x) => x !== pinnedIp)]
-    : [...cachedIps, ...(await getIndianProxyList(false)).filter((x) => !cachedIps.includes(x))];
+    ? [pinnedIp, ...baseOrder.filter((x) => x !== pinnedIp)]
+    : baseOrder;
 
   const tryBatch = async (batch: string[], timeoutMs: number): Promise<Response | null> => {
     if (!batch.length) return null;
@@ -470,12 +513,12 @@ async function fetchViaIndianTunnelPool(
   };
 
   if (pinnedIp || cachedIps.length) {
-    const fast = await tryBatch(candidates.slice(0, 4), 5500);
+    const fast = await tryBatch(candidates.slice(0, 4), 4500);
     if (fast) return fast;
   }
 
-  for (let i = 0; i < Math.min(candidates.length, 60); i += 15) {
-    const hit = await tryBatch(candidates.slice(i, i + 15), 5000);
+  for (let i = 0; i < Math.min(candidates.length, 90); i += 18) {
+    const hit = await tryBatch(candidates.slice(i, i + 18), 4500);
     if (hit) return hit;
   }
   return null;

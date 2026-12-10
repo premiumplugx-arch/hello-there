@@ -298,21 +298,23 @@ export const Route = createFileRoute('/api/mblive')({
           if (!u) return new Response('Missing u', { status: 400, headers: corsHeaders() });
 
           const up = await fetchWithOptionalRelay(u, hdrs, relay, via);
-          if (!up.ok) return new Response(`Seg ${up.status}`, { status: up.status, headers: corsHeaders() });
+          const viaHdr = up.headers.get('X-Proxy-Via');
+          const extraVia: Record<string, string> = viaHdr ? { 'X-Proxy-Via': viaHdr } : {};
+          if (!up.ok) return new Response(`Seg ${up.status}`, { status: up.status, headers: corsHeaders(extraVia) });
           const bin = new Uint8Array(await up.arrayBuffer());
           const ckMap = parseClearKeyMap(ch.clearkey);
 
           if (init) {
             const out = Object.keys(ckMap).length ? stripCencInit(bin) : bin;
             return new Response(out as unknown as BodyInit, {
-              headers: corsHeaders({ 'Content-Type': 'video/mp4', 'Cache-Control': 'max-age=300' }),
+              headers: corsHeaders({ 'Content-Type': 'video/mp4', 'Cache-Control': 'max-age=300', ...extraVia }),
             });
           }
 
           const keyHex = (kid && ckMap[kid]) || Object.values(ckMap)[0] || '';
           const out = keyHex ? await decryptCencMedia(bin, keyHex) : bin;
           return new Response(out as unknown as BodyInit, {
-            headers: corsHeaders({ 'Content-Type': 'video/iso.segment', 'Cache-Control': 'no-store' }),
+            headers: corsHeaders({ 'Content-Type': 'video/iso.segment', 'Cache-Control': 'no-store', ...extraVia }),
           });
         }
 
