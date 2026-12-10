@@ -238,7 +238,7 @@ export function normalizeChannels(
  */
 export function filterChannels(
   channels: NormalizedChannel[],
-  opts: { group?: string; q?: string; limit?: number },
+  opts: { group?: string | undefined; q?: string | undefined; limit?: number | undefined },
 ): NormalizedChannel[] {
   let list = channels;
 

@@ -83,15 +83,15 @@ export interface EngineHealth {
 }
 
 export interface EngineOptions {
-  view?: string;
-  format?: 'm3u' | 'json' | 'txt' | 'xmltv';
-  group?: string;
-  q?: string;
-  limit?: number;
-  download?: boolean;
-  health?: boolean;
-  refresh?: boolean;
-  ua?: string;
+  view?: string | undefined;
+  format?: 'm3u' | 'json' | 'txt' | 'xmltv' | undefined;
+  group?: string | undefined;
+  q?: string | undefined;
+  limit?: number | undefined;
+  download?: boolean | undefined;
+  health?: boolean | undefined;
+  refresh?: boolean | undefined;
+  ua?: string | undefined;
 }
 
 export interface EngineResult {
