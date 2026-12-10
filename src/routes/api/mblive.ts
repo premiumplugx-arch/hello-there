@@ -56,8 +56,8 @@ export const Route = createFileRoute('/api/mblive')({
         const refresh = getParam(reqUrl, 'refresh') === '1';
         const apiBase = `${reqUrl.origin}/api/mblive`;
 
-        if (action === 'proxies') {
-          const list = await getIndianProxyList(refresh);
+        if (action === 'proxies' || action === 'probe_proxies') {
+          const list = await getIndianProxyList(refresh || action === 'probe_proxies');
           return Response.json(
             {
               success: true,
@@ -66,6 +66,7 @@ export const Route = createFileRoute('/api/mblive')({
               sources: [
                 'proxifly/free-proxy-list (IN)',
                 'databay-labs/free-proxy-list (IN)',
+                'geonode IN',
                 'curated 816a2e3e relays',
               ],
             },
@@ -203,7 +204,10 @@ export const Route = createFileRoute('/api/mblive')({
           const idEnc = encodeURIComponent(ch.id);
 
           const up = await fetchWithOptionalRelay(ch.url, hdrs, relay, via);
-          if (!up.ok) return new Response(`Upstream ${up.status}`, { status: up.status, headers: corsHeaders() });
+          const viaHdr = up.headers.get('X-Proxy-Via');
+          const extraVia: Record<string, string> = viaHdr ? { 'X-Proxy-Via': viaHdr } : {};
+          const effViaQ = via !== 'auto' ? viaQ : (viaHdr ? `&via=${encodeURIComponent(viaHdr)}` : '');
+          if (!up.ok) return new Response(`Upstream ${up.status}`, { status: up.status, headers: corsHeaders(extraVia) });
           const body = await up.text();
 
           if (ch.url.toLowerCase().includes('.m3u8')) {
@@ -216,26 +220,26 @@ export const Route = createFileRoute('/api/mblive')({
                 const wrap = (rel: string) => {
                   let abs = resolveDashUrl(ch.url, rel);
                   if (pq && !abs.includes('?')) abs += pq;
-                  return `${apiBase}?action=proxy_url&id=${idEnc}${viaQ}${relayQ}&u=${encodeURIComponent(abs)}`;
+                  return `${apiBase}?action=proxy_url&id=${idEnc}${effViaQ}${relayQ}&u=${encodeURIComponent(abs)}`;
                 };
                 if (t.startsWith('#')) return line.replace(/URI="([^"]+)"/g, (_, u) => `URI="${wrap(u)}"`);
                 return wrap(t);
               })
               .join('\n');
             return new Response(rewritten, {
-              headers: corsHeaders({ 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Cache-Control': 'no-store' }),
+              headers: corsHeaders({ 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Cache-Control': 'no-store', ...extraVia }),
             });
           }
 
           const mpd = parseMpdXml(body, ch.url);
           if (!mpd.success || !mpd.video.length) {
-            return new Response('MPD parse error', { status: 502, headers: corsHeaders() });
+            return new Response('MPD parse error', { status: 502, headers: corsHeaders(extraVia) });
           }
 
           const aTrack = mpd.audio[0];
           const refV = mpd.video[0];
           if (!refV) {
-            return new Response('Video track missing', { status: 502, headers: corsHeaders() });
+            return new Response('Video track missing', { status: 502, headers: corsHeaders(extraVia) });
           }
           if (!track) {
             const out = ['#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-INDEPENDENT-SEGMENTS'];
@@ -243,7 +247,7 @@ export const Route = createFileRoute('/api/mblive')({
             if (aTrack) {
               const lang = aTrack.lang || 'hi';
               out.push(
-                `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Audio (${lang})",LANGUAGE="${lang}",DEFAULT=YES,AUTOSELECT=YES,URI="${apiBase}?action=hls&id=${idEnc}&track=a&rep=${encodeURIComponent(aTrack.id)}${viaQ}${relayQ}"`,
+                `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Audio (${lang})",LANGUAGE="${lang}",DEFAULT=YES,AUTOSELECT=YES,URI="${apiBase}?action=hls&id=${idEnc}&track=a&rep=${encodeURIComponent(aTrack.id)}${effViaQ}${relayQ}"`,
               );
               audioAttr = ',AUDIO="aud"';
             }
@@ -251,16 +255,16 @@ export const Route = createFileRoute('/api/mblive')({
               const resAttr = vt.width && vt.height ? `,RESOLUTION=${vt.width}x${vt.height}` : '';
               const codecs = [vt.codecs || 'avc1.4d401f', aTrack?.codecs || ''].filter(Boolean).join(',');
               out.push(`#EXT-X-STREAM-INF:BANDWIDTH=${vt.bw}${resAttr},CODECS="${codecs}"${audioAttr}`);
-              out.push(`${apiBase}?action=hls&id=${idEnc}&track=v&rep=${encodeURIComponent(vt.id)}${viaQ}${relayQ}`);
+              out.push(`${apiBase}?action=hls&id=${idEnc}&track=v&rep=${encodeURIComponent(vt.id)}${effViaQ}${relayQ}`);
             }
             return new Response(out.join('\n') + '\n', {
-              headers: corsHeaders({ 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Cache-Control': 'no-store' }),
+              headers: corsHeaders({ 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Cache-Control': 'no-store', ...extraVia }),
             });
           }
 
           const pool = track === 'a' ? mpd.audio : mpd.video;
           const sel = (rep ? pool.find((t) => t.id === rep) : undefined) || pool[0];
-          if (!sel) return new Response('Track not found', { status: 404, headers: corsHeaders() });
+          if (!sel) return new Response('Track not found', { status: 404, headers: corsHeaders(extraVia) });
 
           const { vTail, aTail, seq } = alignAvWindows(refV.segments, aTrack?.segments || [], 8);
           const segs = track === 'a' ? aTail : sel.id === refV.id ? vTail : sel.segments.slice(-vTail.length);
@@ -270,15 +274,15 @@ export const Route = createFileRoute('/api/mblive')({
           const lines = ['#EXTM3U', '#EXT-X-VERSION:7', `#EXT-X-TARGETDURATION:${targetDur}`, `#EXT-X-MEDIA-SEQUENCE:${seq}`];
           if (sel.init) {
             lines.push(
-              `#EXT-X-MAP:URI="${apiBase}?action=seg&id=${idEnc}&init=1${kidQ}${viaQ}${relayQ}&u=${encodeURIComponent(sel.init)}"`,
+              `#EXT-X-MAP:URI="${apiBase}?action=seg&id=${idEnc}&init=1${kidQ}${effViaQ}${relayQ}&u=${encodeURIComponent(sel.init)}"`,
             );
           }
           for (const s of segs) {
             lines.push(`#EXTINF:${s.dur.toFixed(3)},`);
-            lines.push(`${apiBase}?action=seg&id=${idEnc}&init=0${kidQ}${viaQ}${relayQ}&u=${encodeURIComponent(s.url)}`);
+            lines.push(`${apiBase}?action=seg&id=${idEnc}&init=0${kidQ}${effViaQ}${relayQ}&u=${encodeURIComponent(s.url)}`);
           }
           return new Response(lines.join('\n') + '\n', {
-            headers: corsHeaders({ 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Cache-Control': 'no-store' }),
+            headers: corsHeaders({ 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Cache-Control': 'no-store', ...extraVia }),
           });
         }
 
