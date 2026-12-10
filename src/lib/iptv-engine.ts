@@ -269,8 +269,40 @@ let memoryCache: {
   timestamp: number;
 } | null = null;
 
+async function readEdgeFeedCache(cacheKey: string): Promise<{ data: RawChannel[]; timestamp: number } | null> {
+  try {
+    const cacheStorage = (globalThis as { caches?: { default?: Cache } }).caches;
+    const edgeCache = cacheStorage?.default;
+    if (!edgeCache) return null;
+    const req = new Request(`https://cache.plugx.internal/feed/${encodeURIComponent(cacheKey)}`);
+    const hit = await edgeCache.match(req);
+    if (!hit) return null;
+    const parsed = (await hit.json()) as { data?: RawChannel[]; timestamp?: number };
+    if (Array.isArray(parsed.data) && parsed.data.length > 0 && typeof parsed.timestamp === 'number') {
+      return { data: parsed.data, timestamp: parsed.timestamp };
+    }
+  } catch {}
+  return null;
+}
+
+async function writeEdgeFeedCache(cacheKey: string, data: RawChannel[], timestamp: number, ttlSec: number): Promise<void> {
+  try {
+    const cacheStorage = (globalThis as { caches?: { default?: Cache } }).caches;
+    const edgeCache = cacheStorage?.default;
+    if (!edgeCache) return;
+    const req = new Request(`https://cache.plugx.internal/feed/${encodeURIComponent(cacheKey)}`);
+    const resp = new Response(JSON.stringify({ data, timestamp }), {
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': `public, max-age=${Math.max(60, ttlSec)}`,
+      },
+    });
+    await edgeCache.put(req, resp);
+  } catch {}
+}
+
 /**
- * Fetch raw channels with cache support.
+ * Fetch raw channels with cache + Cloudflare Edge Cache API support.
  */
 export async function fetchChannels(
   config: EngineConfig = DEFAULT_CONFIG,
@@ -283,7 +315,7 @@ export async function fetchChannels(
   const cacheKey = config.apis.join('|');
   const now = Math.floor(Date.now() / 1000);
 
-  // Check valid cache
+  // Check valid in-memory cache
   if (!forceRefresh && memoryCache && memoryCache.key === cacheKey) {
     const age = now - memoryCache.timestamp;
     const cookieExp = payloadCookieExpiry(memoryCache.data, config.cookieTtl);
@@ -293,6 +325,23 @@ export async function fetchChannels(
         source: 'cache',
         generatedAt: memoryCache.timestamp,
       };
+    }
+  }
+
+  // Check shared Cloudflare Edge Cache across Worker isolates
+  if (!forceRefresh) {
+    const edgeHit = await readEdgeFeedCache(cacheKey);
+    if (edgeHit) {
+      const age = now - edgeHit.timestamp;
+      const cookieExp = payloadCookieExpiry(edgeHit.data, config.cookieTtl);
+      if (age <= config.staleTtl && (!cookieExp || cookieExp > now)) {
+        memoryCache = { key: cacheKey, data: edgeHit.data, timestamp: edgeHit.timestamp };
+        return {
+          channels: edgeHit.data,
+          source: 'cache',
+          generatedAt: edgeHit.timestamp,
+        };
+      }
     }
   }
 
@@ -318,6 +367,7 @@ export async function fetchChannels(
             data: json as RawChannel[],
             timestamp: now,
           };
+          await writeEdgeFeedCache(cacheKey, json as RawChannel[], now, config.cacheTtl);
           return {
             channels: json as RawChannel[],
             source: forceRefresh ? 'live-forced' : 'live',

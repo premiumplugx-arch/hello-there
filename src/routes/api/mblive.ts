@@ -74,6 +74,39 @@ export const Route = createFileRoute('/api/mblive')({
           );
         }
 
+        const id = getParam(reqUrl, 'id');
+        const segParamCk = getParam(reqUrl, 'ck');
+        const segParamKey = getParam(reqUrl, 'k');
+
+        // Zero-catalog fast path for `seg` when cookie/key are carried directly in the URL
+        if (action === 'seg' && segParamCk !== '') {
+          const u = getParam(reqUrl, 'u');
+          const init = getParam(reqUrl, 'init') === '1';
+          if (!u) return new Response('Missing u', { status: 400, headers: corsHeaders() });
+          const segHdrs: Record<string, string> = {
+            'User-Agent': 'Premium Plugx',
+            Cookie: segParamCk,
+          };
+          const up = await fetchWithOptionalRelay(u, segHdrs, relay, via);
+          const viaHdr = up.headers.get('X-Proxy-Via');
+          const extraVia: Record<string, string> = viaHdr ? { 'X-Proxy-Via': viaHdr } : {};
+          if (!up.ok) return new Response(`Seg ${up.status}`, { status: up.status, headers: corsHeaders(extraVia) });
+          const bin = new Uint8Array(await up.arrayBuffer());
+          const cleanKey = segParamKey.replace(/[^0-9a-f]/gi, '').toLowerCase();
+
+          if (init) {
+            const out = cleanKey.length === 32 || getParam(reqUrl, 'enc') === '1' ? stripCencInit(bin) : bin;
+            return new Response(out as unknown as BodyInit, {
+              headers: corsHeaders({ 'Content-Type': 'video/mp4', 'Cache-Control': 'max-age=300', ...extraVia }),
+            });
+          }
+
+          const out = cleanKey.length === 32 ? await decryptCencMedia(bin, cleanKey) : bin;
+          return new Response(out as unknown as BodyInit, {
+            headers: corsHeaders({ 'Content-Type': 'video/iso.segment', 'Cache-Control': 'no-store', ...extraVia }),
+          });
+        }
+
         const { norm, groupCounts, earliestExp, generatedAt } = await getNormalizedCatalog(refresh);
 
         if (action === 'channels') {
@@ -185,7 +218,6 @@ export const Route = createFileRoute('/api/mblive')({
           });
         }
 
-        const id = getParam(reqUrl, 'id');
         const ch = id ? findChannel(norm, id) : undefined;
         if (!ch && action !== 'proxy_url') {
           return new Response('Channel not found', { status: 404, headers: corsHeaders() });
@@ -275,16 +307,20 @@ export const Route = createFileRoute('/api/mblive')({
           const segs = track === 'a' ? aTail : sel.id === refV.id ? vTail : sel.segments.slice(-vTail.length);
           const targetDur = Math.max(2, ...segs.map((s) => Math.ceil(s.dur)));
           const kidQ = sel.kid ? `&kid=${encodeURIComponent(sel.kid)}` : '';
+          const ckMap = parseClearKeyMap(ch.clearkey);
+          const resolvedKey = (sel.kid && ckMap[sel.kid]) || Object.values(ckMap)[0] || '';
+          const keyFastQ = resolvedKey ? `&k=${resolvedKey}&enc=1` : '';
+          const ckFastQ = ch.cookie ? `&ck=${encodeURIComponent(ch.cookie)}` : '';
 
           const lines = ['#EXTM3U', '#EXT-X-VERSION:7', `#EXT-X-TARGETDURATION:${targetDur}`, `#EXT-X-MEDIA-SEQUENCE:${seq}`];
           if (sel.init) {
             lines.push(
-              `#EXT-X-MAP:URI="${apiBase}?action=seg&id=${idEnc}&init=1${kidQ}${effViaQ}${relayQ}&u=${encodeURIComponent(sel.init)}"`,
+              `#EXT-X-MAP:URI="${apiBase}?action=seg&id=${idEnc}&init=1${kidQ}${keyFastQ}${ckFastQ}${effViaQ}${relayQ}&u=${encodeURIComponent(sel.init)}"`,
             );
           }
           for (const s of segs) {
             lines.push(`#EXTINF:${s.dur.toFixed(3)},`);
-            lines.push(`${apiBase}?action=seg&id=${idEnc}&init=0${kidQ}${effViaQ}${relayQ}&u=${encodeURIComponent(s.url)}`);
+            lines.push(`${apiBase}?action=seg&id=${idEnc}&init=0${kidQ}${keyFastQ}${ckFastQ}${effViaQ}${relayQ}&u=${encodeURIComponent(s.url)}`);
           }
           return new Response(lines.join('\n') + '\n', {
             headers: corsHeaders({ 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Cache-Control': 'no-store', ...extraVia }),

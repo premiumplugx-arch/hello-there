@@ -513,12 +513,12 @@ async function fetchViaIndianTunnelPool(
   };
 
   if (pinnedIp || cachedIps.length) {
-    const fast = await tryBatch(candidates.slice(0, 4), 4500);
+    const fast = await tryBatch(candidates.slice(0, 4), 6000);
     if (fast) return fast;
   }
 
   for (let i = 0; i < Math.min(candidates.length, 90); i += 18) {
-    const hit = await tryBatch(candidates.slice(i, i + 18), 4500);
+    const hit = await tryBatch(candidates.slice(i, i + 18), 5500);
     if (hit) return hit;
   }
   return null;
