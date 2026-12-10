@@ -1,7 +1,10 @@
 /**
- * Indian IP Proxy Pool, Health Racer & Native HTTP CONNECT+TLS Tunnel
+ * Indian IP Proxy Pool, Health Racer & Native HTTP Forward Proxy + CONNECT/TLS Fallback
  * Sources from conversation 816a2e3e (proxifly IN, databay IN, geonode IN + curated relays).
- * Works natively in BOTH Cloudflare Workers (`cloudflare:sockets`) and Node (`node:net` + `node:tls`).
+ *
+ * Plain HTTP forward proxy (`GET http://... HTTP/1.1` over TCP) avoids Cloudflare `workerd` #6903
+ * (`startTls` SNI bug) and eliminates TLS handshake latency; `jiotvmblive.cdn.jio.com` serves
+ * both manifests and fMP4 segments directly over HTTP 200 through Indian proxies.
  */
 
 export const INDIAN_PROXY_SOURCES = [
@@ -126,7 +129,7 @@ function decodeChunkedBody(raw: Uint8Array): Uint8Array {
     const dataStart = lineEnd + 2;
     const dataEnd = Math.min(raw.length, dataStart + chunkSize);
     parts.push(raw.subarray(dataStart, dataEnd));
-    pos = dataEnd + 2; // skip trailing \r\n
+    pos = dataEnd + 2;
   }
   return concatUint8(parts);
 }
@@ -134,7 +137,7 @@ function decodeChunkedBody(raw: Uint8Array): Uint8Array {
 function parseHttpResponse(raw: Uint8Array): { status: number; headers: Headers; body: Uint8Array } {
   const hdrEnd = findHeaderEnd(raw);
   if (hdrEnd < 0) {
-    throw new Error('Malformed HTTP response from proxy tunnel');
+    throw new Error('Malformed HTTP response from proxy');
   }
   const td = new TextDecoder();
   const headerBlock = td.decode(raw.subarray(0, hdrEnd));
@@ -162,7 +165,27 @@ function parseHttpResponse(raw: Uint8Array): { status: number; headers: Headers;
   return { status, headers, body };
 }
 
-function buildHttpRequestBytes(targetUrl: URL, reqHeaders: Record<string, string>): Uint8Array {
+function buildForwardProxyRequest(targetUrl: URL, reqHeaders: Record<string, string>): Uint8Array {
+  // Forward proxy takes full http:// URL in request-line (plain TCP -> zero startTls SNI bug!)
+  const httpTarget = `http://${targetUrl.host}${targetUrl.pathname || '/'}${targetUrl.search || ''}`;
+  const lines = [
+    `GET ${httpTarget} HTTP/1.1`,
+    `Host: ${targetUrl.host}`,
+    `Connection: close`,
+    `Proxy-Connection: close`,
+    `Accept: */*`,
+    `Accept-Encoding: identity`,
+  ];
+  for (const [k, v] of Object.entries(reqHeaders)) {
+    if (!v) continue;
+    const lk = k.toLowerCase();
+    if (lk === 'host' || lk === 'connection' || lk === 'proxy-connection' || lk === 'accept-encoding') continue;
+    lines.push(`${k}: ${v}`);
+  }
+  return new TextEncoder().encode(lines.join('\r\n') + '\r\n\r\n');
+}
+
+function buildOriginHttpRequest(targetUrl: URL, reqHeaders: Record<string, string>): Uint8Array {
   const path = (targetUrl.pathname || '/') + (targetUrl.search || '');
   const lines = [
     `GET ${path} HTTP/1.1`,
@@ -188,7 +211,7 @@ async function readUntilHeaders(reader: ReadableStreamDefaultReader<Uint8Array>,
     const readRes = await Promise.race([
       reader.read(),
       new Promise<{ value: undefined; done: true }>((_, rej) =>
-        setTimeout(() => rej(new Error('CONNECT timeout')), remaining),
+        setTimeout(() => rej(new Error('Header read timeout')), remaining),
       ),
     ]);
     if (readRes.value) {
@@ -198,7 +221,7 @@ async function readUntilHeaders(reader: ReadableStreamDefaultReader<Uint8Array>,
     }
     if (readRes.done) break;
   }
-  throw new Error('CONNECT header incomplete');
+  throw new Error('Header read incomplete');
 }
 
 async function readAllBytes(reader: ReadableStreamDefaultReader<Uint8Array>, timeoutMs: number): Promise<Uint8Array> {
@@ -209,7 +232,7 @@ async function readAllBytes(reader: ReadableStreamDefaultReader<Uint8Array>, tim
     const readRes = await Promise.race([
       reader.read(),
       new Promise<{ value: undefined; done: true }>((_, rej) =>
-        setTimeout(() => rej(new Error('Tunnel read timeout')), remaining),
+        setTimeout(() => rej(new Error('Socket read timeout')), remaining),
       ),
     ]);
     if (readRes.value) chunks.push(readRes.value);
@@ -219,9 +242,80 @@ async function readAllBytes(reader: ReadableStreamDefaultReader<Uint8Array>, tim
 }
 
 /**
- * Open an HTTP CONNECT -> TLS tunnel using Cloudflare Workers `cloudflare:sockets` OR Node `net`+`tls`.
+ * Send plain HTTP forward proxy request over raw TCP (`cloudflare:sockets` or `node:net`).
+ * Zero TLS handshake needed -> works cleanly inside Cloudflare Workers & bypasses workerd #6903.
  */
-async function tunnelHttpsViaProxy(
+async function plainForwardViaProxy(
+  targetUrl: URL,
+  reqHeaders: Record<string, string>,
+  proxyAddr: string,
+  timeoutMs = 5500,
+): Promise<{ status: number; headers: Headers; body: Uint8Array }> {
+  const [proxyHost, portStr] = proxyAddr.split(':');
+  const proxyPort = Number(portStr || 8080);
+  if (!proxyHost || !proxyPort) throw new Error('Invalid proxy');
+  const reqBytes = buildForwardProxyRequest(targetUrl, reqHeaders);
+
+  // 1. Try Cloudflare Workers `cloudflare:sockets` raw TCP
+  let cfErrMsg = '';
+  try {
+    const modName = 'cloudflare:' + 'sockets';
+    const cfSockets = (await import(/* @vite-ignore */ modName)) as {
+      connect: (addr: { hostname: string; port: number }, opts?: { secureTransport?: string }) => any;
+    };
+    if (typeof cfSockets?.connect === 'function') {
+      const sock = cfSockets.connect({ hostname: proxyHost, port: proxyPort });
+      try {
+        const w = sock.writable.getWriter();
+        await w.write(reqBytes);
+        w.releaseLock();
+        const r = sock.readable.getReader();
+        const raw = await readAllBytes(r, timeoutMs);
+        r.releaseLock();
+        try { await sock.close(); } catch {}
+        return parseHttpResponse(raw);
+      } catch (e: any) {
+        try { await sock.close(); } catch {}
+        cfErrMsg = String(e?.message || e);
+        throw new Error(`cfSockets: ${cfErrMsg}`);
+      }
+    }
+  } catch (e: any) {
+    if (cfErrMsg) throw e;
+  }
+
+  // 2. Fallback: Node `node:net` raw TCP
+  const netMod = await import(/* @vite-ignore */ 'node:' + 'net');
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      rawSocket.destroy();
+      reject(new Error('Node proxy timeout'));
+    }, timeoutMs);
+
+    const rawSocket = netMod.connect({ host: proxyHost, port: proxyPort }, () => {
+      rawSocket.write(reqBytes);
+    });
+    const chunks: Buffer[] = [];
+    rawSocket.on('data', (c: Buffer) => chunks.push(c));
+    rawSocket.once('end', () => {
+      clearTimeout(timer);
+      try {
+        resolve(parseHttpResponse(new Uint8Array(Buffer.concat(chunks))));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    rawSocket.once('error', (err: Error) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+/**
+ * Fallback HTTPS CONNECT + TLS tunnel when plain HTTP forward proxy returns 301/302 or fails.
+ */
+async function connectTlsViaProxy(
   targetUrl: URL,
   reqHeaders: Record<string, string>,
   proxyAddr: string,
@@ -231,121 +325,102 @@ async function tunnelHttpsViaProxy(
   const proxyPort = Number(portStr || 8080);
   if (!proxyHost || !proxyPort) throw new Error('Invalid proxy');
 
-  const targetPort = Number(targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80));
+  const targetPort = Number(targetUrl.port || 443);
   const connectPayload = new TextEncoder().encode(
     `CONNECT ${targetUrl.hostname}:${targetPort} HTTP/1.1\r\nHost: ${targetUrl.hostname}:${targetPort}\r\nProxy-Connection: Keep-Alive\r\n\r\n`,
   );
-  const httpPayload = buildHttpRequestBytes(targetUrl, reqHeaders);
+  const httpPayload = buildOriginHttpRequest(targetUrl, reqHeaders);
 
-  // 1. Try Cloudflare Workers `cloudflare:sockets`
+  let cfErrMsg = '';
   try {
     const modName = 'cloudflare:' + 'sockets';
     const cfSockets = (await import(/* @vite-ignore */ modName)) as {
-      connect: (
-        addr: { hostname: string; port: number },
-        opts?: { secureTransport?: string; allowHalfOpen?: boolean },
-      ) => any;
+      connect: (addr: { hostname: string; port: number }, opts?: { secureTransport?: string; allowHalfOpen?: boolean }) => any;
     };
     if (typeof cfSockets?.connect === 'function') {
       const sock = cfSockets.connect(
         { hostname: proxyHost, port: proxyPort },
-        { secureTransport: targetUrl.protocol === 'https:' ? 'starttls' : 'off', allowHalfOpen: false },
+        { secureTransport: 'starttls', allowHalfOpen: false },
       );
       try {
         const w1 = sock.writable.getWriter();
         await w1.write(connectPayload);
         w1.releaseLock();
-
         const r1 = sock.readable.getReader();
         const connRaw = await readUntilHeaders(r1, Math.min(4000, timeoutMs));
+        r1.releaseLock();
         const connLine = new TextDecoder().decode(connRaw.subarray(0, 64));
         if (!/^HTTP\/1\.[01]\s+200\b/i.test(connLine)) {
-          r1.releaseLock();
-          throw new Error(`Proxy CONNECT rejected: ${connLine.split('\r\n')[0]}`);
+          throw new Error(`CONNECT rejected: ${connLine.split('\r\n')[0]}`);
         }
-        r1.releaseLock();
-
-        const ioSock = targetUrl.protocol === 'https:' ? sock.startTls() : sock;
+        const ioSock = sock.startTls({ expectedServerHostname: targetUrl.hostname });
         const w2 = ioSock.writable.getWriter();
         await w2.write(httpPayload);
         w2.releaseLock();
-
         const r2 = ioSock.readable.getReader();
         const rawResp = await readAllBytes(r2, timeoutMs);
         r2.releaseLock();
         try { await ioSock.close(); } catch {}
         return parseHttpResponse(rawResp);
-      } catch (err) {
+      } catch (err: any) {
         try { await sock.close(); } catch {}
-        throw err;
+        cfErrMsg = String(err?.message || err);
+        throw new Error(`cfSockets CONNECT: ${cfErrMsg}`);
       }
     }
   } catch (e: any) {
-    // Only fall through to node:net if cloudflare:sockets module isn't present
-    const msg = String(e?.message || e || '');
-    if (msg.includes('Proxy CONNECT') || msg.includes('timeout') || msg.includes('Malformed HTTP')) {
-      throw e;
-    }
+    if (cfErrMsg) throw e;
   }
 
-  // 2. Fallback: Node `node:net` + `node:tls` (vite dev / preview / Vitest)
   const netMod = await import(/* @vite-ignore */ 'node:' + 'net');
   const tlsMod = await import(/* @vite-ignore */ 'node:' + 'tls');
-
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       rawSocket.destroy();
-      reject(new Error('Node proxy tunnel timeout'));
+      reject(new Error('Node CONNECT timeout'));
     }, timeoutMs);
-
-    const rawSocket = netMod.connect({ host: proxyHost, port: proxyPort }, () => {
-      rawSocket.write(connectPayload);
-    });
-
-    rawSocket.once('error', (err: Error) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-
+    const rawSocket = netMod.connect({ host: proxyHost, port: proxyPort }, () => rawSocket.write(connectPayload));
+    rawSocket.once('error', (err: Error) => { clearTimeout(timer); reject(err); });
     let buf = Buffer.alloc(0);
-    const onConnectData = (chunk: Buffer) => {
+    const onData = (chunk: Buffer) => {
       buf = Buffer.concat([buf, chunk]);
       const idx = buf.indexOf('\r\n\r\n');
       if (idx === -1) return;
-      rawSocket.off('data', onConnectData);
-
+      rawSocket.off('data', onData);
       const firstLine = buf.subarray(0, idx).toString('utf8').split('\r\n')[0] ?? '';
       if (!/^HTTP\/1\.[01]\s+200\b/i.test(firstLine)) {
-        clearTimeout(timer);
-        rawSocket.destroy();
-        reject(new Error(`Node proxy CONNECT failed: ${firstLine}`));
-        return;
+        clearTimeout(timer); rawSocket.destroy(); reject(new Error(`Node CONNECT failed: ${firstLine}`)); return;
       }
-
-      const ioStream =
-        targetUrl.protocol === 'https:'
-          ? tlsMod.connect({ socket: rawSocket, servername: targetUrl.hostname, rejectUnauthorized: false })
-          : rawSocket;
-
+      const io = tlsMod.connect({ socket: rawSocket, servername: targetUrl.hostname, rejectUnauthorized: false });
       const respChunks: Buffer[] = [];
-      ioStream.on('data', (c: Buffer) => respChunks.push(c));
-      ioStream.once('end', () => {
+      io.on('data', (c: Buffer) => respChunks.push(c));
+      io.once('end', () => {
         clearTimeout(timer);
-        try {
-          resolve(parseHttpResponse(new Uint8Array(Buffer.concat(respChunks))));
-        } catch (err) {
-          reject(err);
-        }
+        try { resolve(parseHttpResponse(new Uint8Array(Buffer.concat(respChunks)))); } catch (e) { reject(e); }
       });
-      ioStream.once('error', (err: Error) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-      ioStream.write(httpPayload);
+      io.once('error', (e: Error) => { clearTimeout(timer); reject(e); });
+      io.write(httpPayload);
     };
-
-    rawSocket.on('data', onConnectData);
+    rawSocket.on('data', onData);
   });
+}
+
+async function proxyFetchSingle(
+  targetUrl: URL,
+  reqHeaders: Record<string, string>,
+  proxyAddr: string,
+  timeoutMs: number,
+): Promise<{ status: number; headers: Headers; body: Uint8Array }> {
+  // Try fast zero-TLS plain HTTP forward proxy first (works cleanly on JioTV & bypasses workerd #6903)
+  try {
+    const plain = await plainForwardViaProxy(targetUrl, reqHeaders, proxyAddr, timeoutMs);
+    if (plain.status >= 200 && plain.status < 300 && plain.body.length > 0) {
+      return plain;
+    }
+  } catch {
+    // fall through to CONNECT+TLS if proxy only supports CONNECT or upstream insists on HTTPS
+  }
+  return connectTlsViaProxy(targetUrl, reqHeaders, proxyAddr, timeoutMs);
 }
 
 function recordHealthyIndian(ip: string, ms: number) {
@@ -372,15 +447,14 @@ async function fetchViaIndianTunnelPool(
     ? [pinnedIp, ...cachedIps.filter((x) => x !== pinnedIp)]
     : [...cachedIps, ...(await getIndianProxyList(false)).filter((x) => !cachedIps.includes(x))];
 
-  // First try cached/pinned quickly in parallel (up to 4), then scan batches of 15
   const tryBatch = async (batch: string[], timeoutMs: number): Promise<Response | null> => {
     if (!batch.length) return null;
     try {
-      const winner = await Promise.any(
+      return await Promise.any(
         batch.map(async (ip) => {
           const t0 = Date.now();
-          const res = await tunnelHttpsViaProxy(targetUrl, headers, ip, timeoutMs);
-          if (res.status >= 200 && res.status < 400 && res.body.length > 0) {
+          const res = await proxyFetchSingle(targetUrl, headers, ip, timeoutMs);
+          if (res.status >= 200 && res.status < 300 && res.body.length > 0) {
             recordHealthyIndian(ip, Date.now() - t0);
             const h = new Headers(res.headers);
             h.set('X-Proxy-Via', ip);
@@ -390,34 +464,23 @@ async function fetchViaIndianTunnelPool(
           throw new Error(`HTTP ${res.status}`);
         }),
       );
-      return winner;
     } catch {
       return null;
     }
   };
 
-  // Fast path: pinned or known healthy
   if (pinnedIp || cachedIps.length) {
-    const fast = await tryBatch(candidates.slice(0, 4), 6000);
+    const fast = await tryBatch(candidates.slice(0, 4), 5500);
     if (fast) return fast;
   }
 
-  // Scan pool batches
-  for (let i = 0; i < Math.min(candidates.length, 75); i += 15) {
-    const hit = await tryBatch(candidates.slice(i, i + 15), 5500);
+  for (let i = 0; i < Math.min(candidates.length, 60); i += 15) {
+    const hit = await tryBatch(candidates.slice(i, i + 15), 5000);
     if (hit) return hit;
   }
   return null;
 }
 
-/**
- * Geo-aware JioTV CDN fetch:
- *  1. If explicit PHP relay URL provided -> use PHP relay
- *  2. If explicit Indian IP pinned (`1.2.3.4:8080`) or `via=indian` -> HTTP CONNECT+TLS tunnel via Indian IP pool
- *  3. If `via=auto`:
- *     - Skip failing direct retries once edge geo-block (450/451/403) has been detected; go straight to Indian tunnel
- *     - Otherwise try direct `fetch`; on 450/451/403 automatically failover to Indian IP tunnel!
- */
 export async function fetchWithOptionalRelay(
   url: string,
   headers: Record<string, string>,
@@ -465,56 +528,23 @@ export async function debugIndianTunnel(url: string, headers: Record<string, str
   const t0 = Date.now();
   try {
     const targetUrl = new URL(url);
-    const [proxyHost, portStr] = proxyAddr.split(':');
-    const proxyPort = Number(portStr || 8080);
-    const modName = 'cloudflare:' + 'sockets';
-    let cfSockets: any = null;
     try {
-      cfSockets = await import(/* @vite-ignore */ modName);
-      steps.push(`cfSockets keys=${Object.keys(cfSockets || {}).join(',')}`);
+      const plain = await plainForwardViaProxy(targetUrl, headers, proxyAddr, 5500);
+      steps.push(`plainForward HTTP=${plain.status} bodyLen=${plain.body.length} (${Date.now() - t0}ms)`);
+      if (plain.status >= 200 && plain.status < 300) return { ok: true, mode: 'plainForward', steps };
     } catch (e: any) {
-      steps.push(`cfSockets import err=${e?.message || e}`);
+      steps.push(`plainForward err=${e?.message || e} (${Date.now() - t0}ms)`);
     }
-
-    if (cfSockets && typeof cfSockets.connect === 'function') {
-      const sock = cfSockets.connect(
-        { hostname: proxyHost, port: proxyPort },
-        { secureTransport: 'starttls', allowHalfOpen: false },
-      );
-      try {
-        const w1 = sock.writable.getWriter();
-        await w1.write(
-          new TextEncoder().encode(
-            `CONNECT ${targetUrl.hostname}:443 HTTP/1.1\r\nHost: ${targetUrl.hostname}:443\r\nProxy-Connection: Keep-Alive\r\n\r\n`,
-          ),
-        );
-        w1.releaseLock();
-        steps.push(`CONNECT written (${Date.now() - t0}ms)`);
-        const r1 = sock.readable.getReader();
-        const connRaw = await readUntilHeaders(r1, 5000);
-        r1.releaseLock();
-        steps.push(`CONNECT resp=${new TextDecoder().decode(connRaw).split('\r\n')[0]} (${Date.now() - t0}ms)`);
-        const ioSock = sock.startTls({ expectedServerHostname: targetUrl.hostname });
-        steps.push(`startTls called (${Date.now() - t0}ms)`);
-        const w2 = ioSock.writable.getWriter();
-        await w2.write(buildHttpRequestBytes(targetUrl, headers));
-        w2.releaseLock();
-        const r2 = ioSock.readable.getReader();
-        const rawResp = await readAllBytes(r2, 5000);
-        r2.releaseLock();
-        const parsed = parseHttpResponse(rawResp);
-        steps.push(`HTTP=${parsed.status} bodyLen=${parsed.body.length} (${Date.now() - t0}ms)`);
-        return { ok: true, steps };
-      } catch (e: any) {
-        steps.push(`cfSockets runtime err=${e?.message || e}`);
-        try { await sock.close(); } catch {}
-      }
+    try {
+      const conn = await connectTlsViaProxy(targetUrl, headers, proxyAddr, 5500);
+      steps.push(`connectTls HTTP=${conn.status} bodyLen=${conn.body.length} (${Date.now() - t0}ms)`);
+      return { ok: conn.status >= 200 && conn.status < 300, mode: 'connectTls', steps };
+    } catch (e: any) {
+      steps.push(`connectTls err=${e?.message || e} (${Date.now() - t0}ms)`);
     }
-    const res = await tunnelHttpsViaProxy(targetUrl, headers, proxyAddr, 6000);
-    steps.push(`fallback ok HTTP=${res.status} len=${res.body.length}`);
-    return { ok: true, steps };
+    return { ok: false, steps };
   } catch (e: any) {
-    steps.push(`fatal=${e?.message || e} (${Date.now() - t0}ms)`);
+    steps.push(`fatal=${e?.message || e}`);
     return { ok: false, steps };
   }
 }
