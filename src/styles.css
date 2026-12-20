@@ -153,3 +153,34 @@
     color: var(--color-foreground);
   }
 }
+
+/* DASH player stretch / aspect modes (inline + fullscreen) */
+.jmb-video-fit,
+.jmb-video-fit:fullscreen {
+  object-fit: contain !important;
+  transform: none !important;
+}
+
+.jmb-video-fill,
+.jmb-video-fill:fullscreen {
+  object-fit: fill !important;
+  transform: none !important;
+}
+
+.jmb-video-cover,
+.jmb-video-cover:fullscreen {
+  object-fit: cover !important;
+  transform: none !important;
+}
+
+.jmb-video-zoom,
+.jmb-video-zoom:fullscreen {
+  object-fit: cover !important;
+  transform: scale(1.25) !important;
+}
+
+.jmb-video-zoom-lg,
+.jmb-video-zoom-lg:fullscreen {
+  object-fit: cover !important;
+  transform: scale(1.5) !important;
+}

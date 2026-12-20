@@ -7,17 +7,17 @@ import { JioTVMBLive } from '@/components/JioTVMBLive';
 export const Route = createFileRoute('/')({
   head: () => ({
     meta: [
-      { title: 'PlugX Premium IPTV Engine v5.2.0 — JioTV STB Edition' },
+      { title: 'PlugX Premium IPTV Engine v5.2.0 — JIO TV Edition' },
       {
         name: 'description',
         content:
-          'High-performance JioTV STB IPTV playlist generator with ClearKey DRM support, dynamic tokens, and multi-format export for VLC, Kodi, TiviMate, and OTT Navigator.',
+          'High-performance JIO TV IPTV playlist generator with ClearKey DRM support, dynamic tokens, and multi-format export for VLC, Kodi, TiviMate, and OTT Navigator.',
       },
       { property: 'og:title', content: 'PlugX Premium IPTV Engine v5.2.0' },
       {
         property: 'og:description',
         content:
-          'High-performance JioTV STB IPTV playlist generator with ClearKey DRM support and multi-format export.',
+          'High-performance JIO TV IPTV playlist generator with ClearKey DRM support and multi-format export.',
       },
     ],
   }),
@@ -80,7 +80,7 @@ function Index() {
                   v5.2.0
                 </span>
               </div>
-              <p className="text-xs text-muted-foreground">JioTV STB Engine & Playlist Manager</p>
+              <p className="text-xs text-muted-foreground">JIO TV Engine & Playlist Manager</p>
             </div>
           </div>
 
@@ -109,7 +109,7 @@ function Index() {
                 : 'bg-card border border-border text-muted-foreground hover:text-foreground'
             }`}
           >
-            JioTV MB Live Studio (HLS + DASH + Indian IP)
+            JioTV MB Live Studio (DASH)
           </button>
           <button
             onClick={() => setStudioTab('playlist')}
@@ -119,7 +119,7 @@ function Index() {
                 : 'bg-card border border-border text-muted-foreground hover:text-foreground'
             }`}
           >
-            Classic STB Playlist Generator (/api/playlist)
+            Classic JIO TV Playlist Generator (/api/playlist)
           </button>
         </div>
 
@@ -175,7 +175,7 @@ function Index() {
                 onChange={(e) => setFormat(e.target.value as any)}
                 className="w-full px-3 py-2 rounded-lg bg-background border border-input text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
               >
-                <option value="m3u">M3U Playlist (JioTV STB)</option>
+                <option value="m3u">M3U Playlist (JIO TV)</option>
                 <option value="json">JSON API Dump</option>
                 <option value="xmltv">XMLTV (EPG Skeleton)</option>
                 <option value="txt">TXT Stream URLs</option>
@@ -251,7 +251,7 @@ function Index() {
           {loading ? (
             <div className="py-20 flex flex-col items-center justify-center text-muted-foreground">
               <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin mb-4" />
-              <p className="text-sm font-mono">Fetching channels from JioSTB engine...</p>
+              <p className="text-sm font-mono">Fetching channels from JIO TV engine...</p>
             </div>
           ) : (
             <ChannelList channels={channels} onSelectChannel={setSelectedChannel} />

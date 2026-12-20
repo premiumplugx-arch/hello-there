@@ -4,10 +4,13 @@ import {
   Check,
   Copy,
   Download,
+  Expand,
   Film,
   Filter,
   Globe,
   Heart,
+  Maximize2,
+  Minimize2,
   Play,
   RefreshCw,
   Search,
@@ -18,6 +21,7 @@ import {
   Tv,
   Wifi,
   X,
+  Zap,
 } from 'lucide-react';
 
 export interface JioMBChannel {
@@ -32,7 +36,6 @@ export interface JioMBChannel {
   manifest?: 'mpd' | 'hls';
   is_mblive?: boolean;
   is_hd?: boolean;
-  hls_url?: string;
   dash_proxy_url?: string;
 }
 
@@ -46,20 +49,51 @@ interface MBLiveCatalogResponse {
   generated_ist?: string;
   indian_proxies?: {
     total_pool: number;
-    sample?: string[];
-    healthy?: Array<{ ip: string; ms: number }>;
-    best?: string;
   };
   groups: Record<string, number>;
   channels: JioMBChannel[];
 }
 
+interface ShakaPlayerInstance {
+  attach: (video: HTMLVideoElement) => Promise<void>;
+  configure: (config: Record<string, unknown>) => void;
+  load: (uri: string) => Promise<void>;
+  destroy: () => Promise<void> | void;
+  seekRange: () => { start: number; end: number };
+  addEventListener: (event: string, listener: (ev: { detail?: { code?: number; message?: string } }) => void) => void;
+}
+
+interface ShakaNamespace {
+  Player: new () => ShakaPlayerInstance;
+}
+
 declare global {
   interface Window {
-    Hls?: any;
-    shaka?: any;
+    shaka?: ShakaNamespace;
   }
 }
+
+type StretchMode = 'fit' | 'fill' | 'cover' | 'zoom' | 'zoom-lg';
+type AspectFrame = '16:9' | '21:9' | '4:3';
+
+const STRETCH_MODES: Array<{
+  mode: StretchMode;
+  label: string;
+  title: string;
+  videoClass: string;
+}> = [
+  { mode: 'fit', label: 'Fit', title: 'Original aspect ratio (contain)', videoClass: 'jmb-video-fit' },
+  { mode: 'fill', label: 'Stretch', title: 'Stretch video to fill player frame', videoClass: 'jmb-video-fill' },
+  { mode: 'cover', label: 'Cover', title: 'Crop edges to fill frame without distortion', videoClass: 'jmb-video-cover' },
+  { mode: 'zoom', label: 'Zoom 1.25x', title: 'Zoom 1.25x', videoClass: 'jmb-video-zoom' },
+  { mode: 'zoom-lg', label: 'Zoom 1.5x', title: 'Zoom 1.5x', videoClass: 'jmb-video-zoom-lg' },
+];
+
+const ASPECT_FRAMES: Array<{ mode: AspectFrame; label: string; cls: string }> = [
+  { mode: '16:9', label: '16:9', cls: 'aspect-video' },
+  { mode: '21:9', label: '21:9 Wide', cls: 'aspect-[21/9]' },
+  { mode: '4:3', label: '4:3', cls: 'aspect-[4/3]' },
+];
 
 interface JioTVMBLiveProps {
   /** Uses same-origin Nitro /api/mblive by default inside Lovable, or point to jiombffmpeg PHP api.php */
@@ -67,13 +101,16 @@ interface JioTVMBLiveProps {
   phpApiUrl?: string;
 }
 
-function loadScriptOnce(src: string, globalKey: 'Hls' | 'shaka'): Promise<any> {
+function loadScriptOnce(src: string, globalKey: 'shaka'): Promise<ShakaNamespace> {
   if (typeof window === 'undefined') return Promise.reject(new Error('No window'));
   if (window[globalKey]) return Promise.resolve(window[globalKey]);
   return new Promise((resolve, reject) => {
     const existing = document.querySelector(`script[data-jmb="${globalKey}"]`) as HTMLScriptElement | null;
     if (existing) {
-      existing.addEventListener('load', () => resolve(window[globalKey]));
+      existing.addEventListener('load', () => {
+        if (window[globalKey]) resolve(window[globalKey]);
+        else reject(new Error(`${globalKey} unavailable after load`));
+      });
       existing.addEventListener('error', reject);
       return;
     }
@@ -81,7 +118,10 @@ function loadScriptOnce(src: string, globalKey: 'Hls' | 'shaka'): Promise<any> {
     s.src = src;
     s.async = true;
     s.dataset['jmb'] = globalKey;
-    s.onload = () => resolve(window[globalKey]);
+    s.onload = () => {
+      if (window[globalKey]) resolve(window[globalKey]);
+      else reject(new Error(`${globalKey} unavailable after load`));
+    };
     s.onerror = () => reject(new Error(`Failed to load ${src}`));
     document.head.appendChild(s);
   });
@@ -99,7 +139,6 @@ export function JioTVMBLive({
   const [channels, setChannels] = useState<JioMBChannel[]>([]);
   const [groups, setGroups] = useState<Record<string, number>>({});
   const [stats, setStats] = useState({ count: 0, mblive: 0, total: 0, cookieExp: '--' });
-  const [indianIps, setIndianIps] = useState<string[]>([]);
   const [proxyPoolCount, setProxyPoolCount] = useState<number>(0);
 
   const [cdnFilter, setCdnFilter] = useState<'mblive' | 'all'>('mblive');
@@ -108,8 +147,17 @@ export function JioTVMBLive({
   const [hdOnly, setHdOnly] = useState<boolean>(false);
   const [favOnly, setFavOnly] = useState<boolean>(false);
   const [viaMode, setViaMode] = useState<string>('auto');
-  const [engine, setEngine] = useState<'hls' | 'dash'>('hls');
-  const [m3uMode, setM3uMode] = useState<'hls' | 'dash' | 'proxy_dash'>('hls');
+  const [m3uMode, setM3uMode] = useState<'dash' | 'proxy_dash'>('dash');
+  const [stretchMode, setStretchMode] = useState<StretchMode>(() => {
+    try {
+      const saved = localStorage.getItem('jmb_stretch_mode') as StretchMode | null;
+      return saved && STRETCH_MODES.some((m) => m.mode === saved) ? saved : 'fit';
+    } catch {
+      return 'fit';
+    }
+  });
+  const [aspectFrame, setAspectFrame] = useState<AspectFrame>('16:9');
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
   const [favorites, setFavorites] = useState<string[]>(() => {
     try {
@@ -126,9 +174,9 @@ export function JioTVMBLive({
   const [copiedKey, setCopiedKey] = useState<string>('');
   const [showPlaylistModal, setShowPlaylistModal] = useState<boolean>(false);
 
+  const playerStageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const hlsRef = useRef<any>(null);
-  const shakaRef = useRef<any>(null);
+  const shakaRef = useRef<ShakaPlayerInstance | null>(null);
   const playNonceRef = useRef<number>(0);
 
   const activeBase = useMemo(() => {
@@ -163,14 +211,10 @@ export function JioTVMBLive({
       });
       if (data.indian_proxies) {
         setProxyPoolCount(data.indian_proxies.total_pool || 0);
-        const ips =
-          data.indian_proxies.healthy?.map((h) => h.ip) ||
-          data.indian_proxies.sample ||
-          [];
-        setIndianIps(ips);
       }
-    } catch (e: any) {
-      setError(`Failed loading JioTVMBLive feed from ${activeBase}: ${e?.message || String(e)}`);
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setError(`Failed loading JioTVMBLive feed from ${activeBase}: ${msg}`);
     } finally {
       setLoading(false);
     }
@@ -182,12 +226,12 @@ export function JioTVMBLive({
   }, [activeBase, cdnFilter]);
 
   const cleanupPlayers = () => {
-    if (hlsRef.current) {
-      try { hlsRef.current.destroy(); } catch {}
-      hlsRef.current = null;
-    }
     if (shakaRef.current) {
-      try { shakaRef.current.destroy(); } catch {}
+      try {
+        void shakaRef.current.destroy();
+      } catch {
+        /* ignore */
+      }
       shakaRef.current = null;
     }
     if (videoRef.current) {
@@ -198,6 +242,75 @@ export function JioTVMBLive({
 
   useEffect(() => () => cleanupPlayers(), []);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem('jmb_stretch_mode', stretchMode);
+    } catch {
+      /* ignore */
+    }
+  }, [stretchMode]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  useEffect(() => {
+    if (!activeChannel) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = document.activeElement?.tagName ?? '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 's' || e.key === 'S') {
+        e.preventDefault();
+        cycleStretchMode();
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        void toggleFullscreen();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [activeChannel]);
+
+  const cycleStretchMode = () => {
+    setStretchMode((prev) => {
+      const idx = STRETCH_MODES.findIndex((m) => m.mode === prev);
+      return STRETCH_MODES[(idx + 1) % STRETCH_MODES.length]?.mode ?? 'fit';
+    });
+  };
+
+  const toggleFullscreen = async () => {
+    const el = playerStageRef.current;
+    if (!el) return;
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await el.requestFullscreen();
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const snapLiveEdge = () => {
+    const v = videoRef.current;
+    const p = shakaRef.current;
+    if (!v || !p) return;
+    try {
+      const rng = p.seekRange();
+      if (rng?.end && Number.isFinite(rng.end)) {
+        v.currentTime = Math.max(rng.start, rng.end - 2);
+        void v.play().catch(() => {});
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+
   const buildChannelUrls = (ch: JioMBChannel) => {
     const relayQ = backendMode === 'edge' && relayUrl.trim() ? `&relay=${encodeURIComponent(relayUrl.trim())}` : '';
     const viaQ = viaMode !== 'auto' ? `&via=${encodeURIComponent(viaMode)}` : '';
@@ -205,7 +318,6 @@ export function JioTVMBLive({
     const ckParam = ch.cookie ? encodeURIComponent(ch.cookie) : '';
     const uaParam = encodeURIComponent('Premium Plugx');
     return {
-      hls: `${activeBase}?${actionParam}=hls&id=${idEnc}${viaQ}${relayQ}`,
       dashProxy: `${activeBase}?${actionParam}=mpd&id=${idEnc}${viaQ}${relayQ}`,
       kodi: `${ch.url}?|${ckParam ? `Cookie=${ckParam}&` : ''}User-Agent=${uaParam}${
         ch.clearkey ? `&drmScheme=clearkey&drmLicense=${ch.clearkey}` : ''
@@ -214,7 +326,7 @@ export function JioTVMBLive({
         ch.cookie ? `-headers "Cookie: ${ch.cookie}\\r\\n" ` : ''
       }${ch.clearkey ? `-cenc_decryption_key ${(ch.clearkey.split(',')[0] ?? '').split(':')[1] ?? ''} ` : ''}-i "${
         ch.url
-      }" -c copy -f hls stream.m3u8`,
+      }" -c copy -f mp4 stream.mp4`,
     };
   };
 
@@ -225,69 +337,48 @@ export function JioTVMBLive({
     if (!video) return;
 
     const urls = buildChannelUrls(ch);
+    setPlayerStatus(`Loading DASH ClearKey (${ch.name})...`);
+    try {
+      const shaka = await loadScriptOnce(
+        'https://cdnjs.cloudflare.com/ajax/libs/shaka-player/4.11.2/shaka-player.compiled.js',
+        'shaka',
+      );
+      if (playNonceRef.current !== nonce || !videoRef.current) return;
+      const player = new shaka.Player();
+      await player.attach(videoRef.current);
+      shakaRef.current = player;
 
-    if (engine === 'dash') {
-      setPlayerStatus(`Loading DASH ClearKey (${ch.name})...`);
-      try {
-        const shaka = await loadScriptOnce(
-          'https://cdnjs.cloudflare.com/ajax/libs/shaka-player/4.11.2/shaka-player.compiled.js',
-          'shaka',
-        );
-        if (playNonceRef.current !== nonce || !videoRef.current) return;
-        const player = new shaka.Player();
-        await player.attach(videoRef.current);
-        shakaRef.current = player;
+      player.addEventListener('error', (event) => {
+        if (playNonceRef.current !== nonce) return;
+        const err = event?.detail;
+        setPlayerStatus(`DASH Error [${err?.code ?? 'ERR'}]: ${err?.message || 'Stream error'}`);
+      });
 
-        if (ch.clearkey) {
-          const clearKeys: Record<string, string> = {};
-          ch.clearkey.split(',').forEach((pair) => {
-            const [k, v] = pair.split(':').map((x) => x.trim());
-            if (k && v) clearKeys[k] = v;
-          });
+      if (ch.clearkey) {
+        const clearKeys: Record<string, string> = {};
+        ch.clearkey.split(',').forEach((pair) => {
+          const [rawK, rawV] = pair.split(':');
+          const k = (rawK ?? '').replace(/[^0-9a-f]/gi, '').toLowerCase();
+          const v = (rawV ?? '').replace(/[^0-9a-f]/gi, '').toLowerCase();
+          if (k.length === 32 && v.length === 32) clearKeys[k] = v;
+        });
+        if (Object.keys(clearKeys).length > 0) {
           player.configure({ drm: { clearKeys } });
         }
-        await player.load(urls.dashProxy);
-        if (playNonceRef.current !== nonce) return;
-        setPlayerStatus(`DASH ClearKey Live • ${ch.name}`);
-        videoRef.current?.play().catch(() => {});
-      } catch (err: any) {
-        if (playNonceRef.current === nonce) {
-          setPlayerStatus(`DASH Error: ${err?.message || err?.code || 'Playback failed'}`);
-        }
       }
-      return;
-    }
 
-    setPlayerStatus(`Loading Clear-HLS .m3u8 (${ch.name})...`);
-    try {
-      const Hls = await loadScriptOnce('https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.17/hls.min.js', 'Hls');
-      if (playNonceRef.current !== nonce || !videoRef.current) return;
-      if (Hls && Hls.isSupported()) {
-        const hls = new Hls({
-          enableWorker: true,
-          lowLatencyMode: false,
-          liveSyncDurationCount: 3,
-          manifestLoadingTimeOut: 30000,
-          fragLoadingTimeOut: 30000,
-        });
-        hlsRef.current = hls;
-        hls.loadSource(urls.hls);
-        hls.attachMedia(videoRef.current);
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          setPlayerStatus(`Clear-HLS Live • ${ch.name}`);
-          videoRef.current?.play().catch(() => {});
-        });
-        hls.on(Hls.Events.ERROR, (_: any, data: any) => {
-          if (data?.fatal) setPlayerStatus(`HLS Error: ${String(data.details)}`);
-        });
-      } else if (videoRef.current.canPlayType('application/vnd.apple.mpegurl')) {
-        videoRef.current.src = urls.hls;
+      await player.load(urls.dashProxy);
+      if (playNonceRef.current !== nonce) return;
+      setPlayerStatus(`DASH ClearKey Live • ${ch.name}`);
+      videoRef.current?.play().catch(() => {
+        if (!videoRef.current) return;
+        videoRef.current.muted = true;
         videoRef.current.play().catch(() => {});
-        setPlayerStatus(`Native HLS • ${ch.name}`);
-      }
-    } catch (err: any) {
+      });
+    } catch (err: unknown) {
       if (playNonceRef.current === nonce) {
-        setPlayerStatus(`HLS Loader Error: ${err?.message || String(err)}`);
+        const e = err as { message?: string; code?: string | number } | null;
+        setPlayerStatus(`DASH Error: ${e?.message || e?.code || 'Playback failed'}`);
       }
     }
   };
@@ -297,7 +388,7 @@ export function JioTVMBLive({
       void startPlayback(activeChannel);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeChannel, engine, viaMode]);
+  }, [activeChannel, viaMode]);
 
   const toggleFav = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -305,7 +396,9 @@ export function JioTVMBLive({
     setFavorites(next);
     try {
       localStorage.setItem('jmb_favs', JSON.stringify(next));
-    } catch {}
+    } catch {
+      /* ignore */
+    }
   };
 
   const copyText = async (key: string, text: string) => {
@@ -313,7 +406,9 @@ export function JioTVMBLive({
       await navigator.clipboard.writeText(text);
       setCopiedKey(key);
       setTimeout(() => setCopiedKey(''), 1600);
-    } catch {}
+    } catch {
+      /* ignore */
+    }
   };
 
   const playlistUrl = useMemo(() => {
@@ -353,9 +448,9 @@ export function JioTVMBLive({
             <Tv className="h-5 w-5" />
           </div>
           <div>
-            <h2 className="text-sm font-bold text-white">JioTV MB Live Studio (shoebpl.php)</h2>
+            <h2 className="text-sm font-bold text-white">JioTV MB Live Studio (DASH ClearKey)</h2>
             <p className="text-xs text-slate-400">
-              {stats.mblive} jiotvmblive • {stats.total} Total • Indian IP Pool: {proxyPoolCount} • Exp: {stats.cookieExp}
+              {stats.mblive} jiotvmblive • {stats.total} Total • Route Pool: {proxyPoolCount} • Exp: {stats.cookieExp}
             </p>
           </div>
         </div>
@@ -369,13 +464,8 @@ export function JioTVMBLive({
               className="bg-transparent text-slate-200 outline-none"
             >
               <option value="auto" className="bg-slate-950">Indian Route: Auto</option>
-              <option value="indian" className="bg-slate-950">Indian IP Pool ({proxyPoolCount})</option>
+              <option value="indian" className="bg-slate-950">Indian Route Pool ({proxyPoolCount})</option>
               <option value="direct" className="bg-slate-950">Direct Edge</option>
-              {indianIps.slice(0, 10).map((ip) => (
-                <option key={ip} value={ip} className="bg-slate-950">
-                  IN IP: {ip}
-                </option>
-              ))}
             </select>
           </div>
 
@@ -453,53 +543,158 @@ export function JioTVMBLive({
       )}
 
       {/* Player */}
-      {activeChannel && (
-        <section className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4 shadow-2xl">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-3">
-              {activeChannel.logo && (
-                <img src={activeChannel.logo} alt={activeChannel.name} className="h-9 w-9 rounded-lg bg-slate-950 object-contain p-1" />
-              )}
-              <div>
-                <h3 className="text-sm font-bold text-white">{activeChannel.name}</h3>
-                <p className="text-xs text-sky-400">
-                  #{activeChannel.id} • {activeChannel.group} • {playerStatus}
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center gap-2">
-              <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-xs">
-                <button
-                  onClick={() => setEngine('hls')}
-                  className={`rounded-md px-2.5 py-1 font-semibold ${engine === 'hls' ? 'bg-sky-600 text-white' : 'text-slate-400'}`}
-                >
-                  Clear-HLS (.m3u8)
-                </button>
-                <button
-                  onClick={() => setEngine('dash')}
-                  className={`rounded-md px-2.5 py-1 font-semibold ${engine === 'dash' ? 'bg-indigo-600 text-white' : 'text-slate-400'}`}
-                >
-                  DASH ClearKey
-                </button>
-              </div>
-              <button
-                onClick={() => { cleanupPlayers(); setActiveChannel(null); }}
-                className="rounded-lg border border-slate-700 bg-slate-800 p-1.5 text-slate-300"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
+      {activeChannel && (() => {
+        const activeStretch = STRETCH_MODES.find((m) => m.mode === stretchMode) ?? STRETCH_MODES[0]!;
+        const activeAspect = ASPECT_FRAMES.find((f) => f.mode === aspectFrame) ?? ASPECT_FRAMES[0]!;
+        const urls = buildChannelUrls(activeChannel);
 
-          <div className="grid gap-4 lg:grid-cols-3">
-            <div className="lg:col-span-2">
-              <video ref={videoRef} controls autoPlay playsInline className="aspect-video w-full rounded-xl border border-slate-800 bg-black" />
+        return (
+          <section className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4 shadow-2xl">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-3">
+                {activeChannel.logo && (
+                  <img src={activeChannel.logo} alt={activeChannel.name} className="h-9 w-9 rounded-lg bg-slate-950 object-contain p-1" />
+                )}
+                <div>
+                  <h3 className="text-sm font-bold text-white">{activeChannel.name}</h3>
+                  <p className="text-xs text-sky-400">
+                    #{activeChannel.id} • {activeChannel.group} • {playerStatus}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded-lg border border-indigo-500/40 bg-indigo-600/20 px-2.5 py-1 text-xs font-semibold text-indigo-300">
+                  DASH ClearKey
+                </span>
+                <button
+                  onClick={snapLiveEdge}
+                  title="Sync to live edge"
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs font-semibold text-slate-200 hover:border-sky-500 hover:text-sky-300"
+                >
+                  <Zap className="h-3.5 w-3.5 text-amber-400" /> Live
+                </button>
+                <button
+                  onClick={cycleStretchMode}
+                  title="Cycle stretch mode"
+                  className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-xs font-semibold text-sky-300 hover:bg-sky-500/25"
+                >
+                  <Expand className="h-3.5 w-3.5" /> {activeStretch.label}
+                </button>
+                <button
+                  onClick={() => void toggleFullscreen()}
+                  title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen with Stretch'}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs font-semibold text-slate-200 hover:border-sky-500 hover:text-sky-300"
+                >
+                  {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+                  {isFullscreen ? 'Exit' : 'Full'}
+                </button>
+                <button
+                  onClick={() => { cleanupPlayers(); setActiveChannel(null); }}
+                  className="rounded-lg border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
-            <div className="space-y-3 text-xs">
-              {(() => {
-                const urls = buildChannelUrls(activeChannel);
-                return [
-                  { k: 'hls', label: 'Clear-HLS (.m3u8)', icon: Play, val: urls.hls },
+
+            <div className="grid gap-4 lg:grid-cols-3">
+              <div className="space-y-2.5 lg:col-span-2">
+                <div
+                  ref={playerStageRef}
+                  onDoubleClick={(e) => {
+                    if ((e.target as HTMLElement)?.closest('button')) return;
+                    void toggleFullscreen();
+                  }}
+                  className={`group relative overflow-hidden rounded-xl border border-slate-800 bg-black ${
+                    isFullscreen ? 'flex h-screen w-screen flex-col rounded-none border-0' : `${activeAspect.cls} w-full`
+                  }`}
+                >
+                  <video
+                    ref={videoRef}
+                    controls
+                    autoPlay
+                    playsInline
+                    className={`h-full w-full bg-black ${activeStretch.videoClass}`}
+                  />
+
+                  {isFullscreen && (
+                    <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/40 to-transparent px-4 py-3 opacity-0 transition-opacity group-hover:opacity-100">
+                      <span className="truncate text-xs font-bold text-white">
+                        {activeChannel.name} • {activeStretch.label}
+                      </span>
+                      <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
+                        {STRETCH_MODES.map((m) => (
+                          <button
+                            key={m.mode}
+                            onClick={() => setStretchMode(m.mode)}
+                            className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                              stretchMode === m.mode
+                                ? 'bg-sky-600 text-white'
+                                : 'border border-white/20 bg-black/60 text-slate-200 hover:border-sky-400'
+                            }`}
+                          >
+                            {m.label}
+                          </button>
+                        ))}
+                        <button
+                          onClick={snapLiveEdge}
+                          className="inline-flex items-center gap-1 rounded-md border border-white/20 bg-black/60 px-2.5 py-1 text-[11px] font-semibold text-amber-300 hover:border-amber-400"
+                        >
+                          <Zap className="h-3 w-3" /> Live
+                        </button>
+                        <button
+                          onClick={() => void toggleFullscreen()}
+                          className="inline-flex items-center gap-1 rounded-md bg-rose-600/90 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-600"
+                        >
+                          <Minimize2 className="h-3 w-3" /> Exit
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Stretch & Frame Controls */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/90 px-3 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="mr-1 font-semibold text-slate-400">Stretch:</span>
+                    {STRETCH_MODES.map((m) => (
+                      <button
+                        key={m.mode}
+                        onClick={() => setStretchMode(m.mode)}
+                        title={m.title}
+                        className={`rounded-lg px-2.5 py-1 font-semibold transition ${
+                          stretchMode === m.mode
+                            ? 'bg-sky-600 text-white shadow-sm'
+                            : 'bg-slate-900 text-slate-300 hover:bg-slate-800'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="mr-1 font-semibold text-slate-400">Frame:</span>
+                    {ASPECT_FRAMES.map((f) => (
+                      <button
+                        key={f.mode}
+                        onClick={() => setAspectFrame(f.mode)}
+                        className={`rounded-lg px-2 py-1 font-semibold transition ${
+                          aspectFrame === f.mode
+                            ? 'bg-indigo-600 text-white'
+                            : 'bg-slate-900 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-3 text-xs">
+                {[
+                  { k: 'dash', label: 'DASH ClearKey (.mpd)', icon: Play, val: urls.dashProxy },
                   { k: 'kodi', label: 'Kodi / OTT ClearKey URL', icon: Shield, val: urls.kodi },
                   { k: 'ffmpeg', label: 'FFmpeg Decrypt CLI', icon: Terminal, val: urls.ffmpeg },
                 ].map(({ k, label, icon: Icon, val }) => (
@@ -518,12 +713,12 @@ export function JioTVMBLive({
                     </div>
                     <div className="max-h-20 overflow-auto break-all font-mono text-[11px] text-sky-300/90">{val}</div>
                   </div>
-                ));
-              })()}
+                ))}
+              </div>
             </div>
-          </div>
-        </section>
-      )}
+          </section>
+        );
+      })()}
 
       {/* Search & Filter Row */}
       <div className="flex flex-wrap items-center gap-2.5 rounded-2xl border border-slate-800 bg-slate-900/60 p-3">
@@ -647,10 +842,9 @@ export function JioTVMBLive({
             <div className="space-y-3 text-xs">
               <select
                 value={m3uMode}
-                onChange={(e) => setM3uMode(e.target.value as 'hls' | 'dash' | 'proxy_dash')}
+                onChange={(e) => setM3uMode(e.target.value as 'dash' | 'proxy_dash')}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
               >
-                <option value="hls">Clear-HLS (.m3u8 decrypted — VLC / Safari / Lovable)</option>
                 <option value="dash">Direct DASH + #KODIPROP ClearKey (Kodi / OTT / TiviMate)</option>
                 <option value="proxy_dash">Proxied DASH + #KODIPROP ClearKey</option>
               </select>

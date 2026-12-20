@@ -203,7 +203,6 @@ export const Route = createFileRoute('/api/mblive')({
               generated_ist: formatIST(generatedAt),
               indian_proxies: {
                 total_pool: indianPool.length,
-                sample: indianPool.slice(0, 20),
               },
               groups: Object.keys(groups).length ? groups : groupCounts,
               channels: filtered.map((c) => ({
