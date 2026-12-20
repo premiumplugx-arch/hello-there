@@ -29,6 +29,17 @@ export const CURATED_INDIAN_PROXIES = [
 let cachedProxyPool: { list: string[]; at: number } = { list: [], at: 0 };
 let healthyIndianCache: Array<{ ip: string; ms: number; at: number }> = [];
 let edgeRequiresIndianTunnel = false;
+const proxyModeCache = new Map<string, 'plain' | 'connect' | 'socks5'>();
+const deadProxyUntil = new Map<string, number>();
+
+function isProxyOnCooldown(ip: string, now = Date.now()): boolean {
+  return (deadProxyUntil.get(ip) ?? 0) > now;
+}
+
+function markProxyDead(ip: string, ttlMs = 90_000): void {
+  deadProxyUntil.set(ip, Date.now() + ttlMs);
+  dropHealthyIndian(ip);
+}
 
 export async function getIndianProxyList(force = false): Promise<string[]> {
   const now = Date.now();
@@ -231,9 +242,11 @@ async function readAllBytes(reader: ReadableStreamDefaultReader<Uint8Array>, tim
   let hdrEnd = -1;
   let expectedTotal = -1;
   let isChunked = false;
+  const tailBuf = new Uint8Array(16);
+  let tailLen = 0;
 
   while (Date.now() < deadline) {
-    const remaining = Math.max(200, deadline - Date.now());
+    const remaining = Math.max(150, deadline - Date.now());
     let readRes: ReadableStreamReadResult<Uint8Array>;
     try {
       readRes = await Promise.race([
@@ -251,8 +264,20 @@ async function readAllBytes(reader: ReadableStreamDefaultReader<Uint8Array>, tim
     }
 
     if (readRes.value) {
-      chunks.push(readRes.value);
-      totalLen += readRes.value.length;
+      const v = readRes.value;
+      chunks.push(v);
+      totalLen += v.length;
+
+      // Track last up to 16 bytes for O(1) chunked EOF check
+      if (v.length >= 16) {
+        tailBuf.set(v.subarray(v.length - 16));
+        tailLen = 16;
+      } else {
+        const keep = Math.min(tailLen, 16 - v.length);
+        if (keep > 0) tailBuf.copyWithin(0, tailLen - keep, tailLen);
+        tailBuf.set(v, keep);
+        tailLen = keep + v.length;
+      }
 
       if (hdrEnd < 0) {
         const merged = concatUint8(chunks);
@@ -268,10 +293,8 @@ async function readAllBytes(reader: ReadableStreamDefaultReader<Uint8Array>, tim
       if (expectedTotal > 0 && totalLen >= expectedTotal) {
         break;
       }
-      if (isChunked && hdrEnd >= 0) {
-        const merged = concatUint8(chunks);
-        const tail = merged.subarray(Math.max(hdrEnd + 4, merged.length - 12));
-        const tailStr = new TextDecoder().decode(tail);
+      if (isChunked && hdrEnd >= 0 && tailLen >= 5) {
+        const tailStr = new TextDecoder().decode(tailBuf.subarray(0, tailLen));
         if (tailStr.endsWith('\r\n0\r\n\r\n') || tailStr === '0\r\n\r\n') {
           break;
         }
@@ -558,26 +581,42 @@ async function proxyFetchSingle(
 ): Promise<{ status: number; headers: Headers; body: Uint8Array }> {
   const spec = parseProxySpec(proxyAddr);
   if (spec.isSocks5) {
-    return socks5PlainViaProxy(targetUrl, reqHeaders, proxyAddr, Math.max(timeoutMs, 8000));
+    proxyModeCache.set(proxyAddr, 'socks5');
+    return socks5PlainViaProxy(targetUrl, reqHeaders, proxyAddr, Math.max(timeoutMs, 5000));
   }
+
+  const knownMode = proxyModeCache.get(proxyAddr);
+  if (knownMode === 'connect') {
+    return connectTlsViaProxy(targetUrl, reqHeaders, proxyAddr, timeoutMs);
+  }
+
   // Try fast zero-TLS plain HTTP forward proxy first (works cleanly on JioTV & bypasses workerd #6903)
   try {
-    const plain = await plainForwardViaProxy(targetUrl, reqHeaders, proxyAddr, timeoutMs);
+    const plainTimeout = knownMode === 'plain' ? timeoutMs : Math.min(timeoutMs, 2400);
+    const plain = await plainForwardViaProxy(targetUrl, reqHeaders, proxyAddr, plainTimeout);
     if (plain.status >= 200 && plain.status < 300 && plain.body.length > 0) {
+      proxyModeCache.set(proxyAddr, 'plain');
       return plain;
     }
   } catch {
     // fall through to CONNECT+TLS if proxy only supports CONNECT or upstream insists on HTTPS
   }
-  return connectTlsViaProxy(targetUrl, reqHeaders, proxyAddr, timeoutMs);
+  const conn = await connectTlsViaProxy(targetUrl, reqHeaders, proxyAddr, timeoutMs);
+  if (conn.status >= 200 && conn.status < 300 && conn.body.length > 0) {
+    proxyModeCache.set(proxyAddr, 'connect');
+  }
+  return conn;
 }
 
 function recordHealthyIndian(ip: string, ms: number) {
   const now = Date.now();
+  deadProxyUntil.delete(ip);
+  const prev = healthyIndianCache.find((x) => x.ip === ip && now - x.at < 10 * 60_000);
+  const smoothedMs = prev ? Math.round(prev.ms * 0.6 + ms * 0.4) : ms;
   healthyIndianCache = healthyIndianCache.filter((x) => x.ip !== ip && now - x.at < 10 * 60_000);
-  healthyIndianCache.unshift({ ip, ms, at: now });
+  healthyIndianCache.push({ ip, ms: smoothedMs, at: now });
   healthyIndianCache.sort((a, b) => a.ms - b.ms);
-  if (healthyIndianCache.length > 8) healthyIndianCache.length = 8;
+  if (healthyIndianCache.length > 12) healthyIndianCache.length = 12;
 }
 
 function dropHealthyIndian(ip: string) {
@@ -591,45 +630,86 @@ async function fetchViaIndianTunnelPool(
 ): Promise<Response | null> {
   const targetUrl = new URL(url);
   const now = Date.now();
-  const cachedIps = healthyIndianCache.filter((x) => now - x.at < 10 * 60_000).map((x) => x.ip);
+  const cachedIps = healthyIndianCache
+    .filter((x) => now - x.at < 10 * 60_000 && !isProxyOnCooldown(x.ip, now))
+    .map((x) => x.ip);
+
+  const trySingle = async (ip: string, timeoutMs: number): Promise<Response> => {
+    const t0 = Date.now();
+    try {
+      const res = await proxyFetchSingle(targetUrl, headers, ip, timeoutMs);
+      if (res.status >= 200 && res.status < 300 && res.body.length > 0) {
+        recordHealthyIndian(ip, Date.now() - t0);
+        const h = new Headers(res.headers);
+        h.set('X-Proxy-Via', ip);
+        return new Response(res.body as unknown as BodyInit, { status: res.status, headers: h });
+      }
+      markProxyDead(ip, 45_000);
+      throw new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      markProxyDead(ip, 60_000);
+      throw err;
+    }
+  };
 
   const tryBatch = async (batch: string[], timeoutMs: number): Promise<Response | null> => {
     if (!batch.length) return null;
     try {
-      return await Promise.any(
-        batch.map(async (ip) => {
-          const t0 = Date.now();
-          const res = await proxyFetchSingle(targetUrl, headers, ip, timeoutMs);
-          if (res.status >= 200 && res.status < 300 && res.body.length > 0) {
-            recordHealthyIndian(ip, Date.now() - t0);
-            const h = new Headers(res.headers);
-            h.set('X-Proxy-Via', ip);
-            return new Response(res.body as unknown as BodyInit, { status: res.status, headers: h });
-          }
-          dropHealthyIndian(ip);
-          throw new Error(`HTTP ${res.status}`);
-        }),
-      );
+      return await Promise.any(batch.map((ip) => trySingle(ip, timeoutMs)));
     } catch {
       return null;
     }
   };
 
-  // Phase 1: Instant zero-GitHub-wait batch using pinned + warm + curated Indian proxies
-  const instantSet = new Set<string>([
-    ...(pinnedIp ? [pinnedIp] : []),
-    ...cachedIps,
-    ...CURATED_INDIAN_PROXIES.slice(0, 4),
-  ]);
-  const instantBatch = Array.from(instantSet);
-  const fast = await tryBatch(instantBatch.slice(0, 4), 5000);
-  if (fast) return fast;
+  // Phase 1: Hedged fast-path — try primary immediately; if >650ms or fails, race top backups concurrently!
+  const candidates = Array.from(
+    new Set<string>([
+      ...(pinnedIp && !isProxyOnCooldown(pinnedIp, now) ? [pinnedIp] : []),
+      ...cachedIps,
+      ...CURATED_INDIAN_PROXIES.filter((ip) => !isProxyOnCooldown(ip, now)),
+    ]),
+  );
 
-  // Phase 2: Full Indian pool only if curated seeds failed
+  if (candidates.length > 0) {
+    const primary = candidates[0]!;
+    const backups = candidates.slice(1, 5);
+    if (backups.length === 0) {
+      const single = await tryBatch([primary], 3500);
+      if (single) return single;
+    } else {
+      let primaryDone = false;
+      const primaryPromise = trySingle(primary, 3500).then((r) => {
+        primaryDone = true;
+        return r;
+      });
+      const hedgedBackupPromise = (async (): Promise<Response> => {
+        await Promise.race([
+          primaryPromise.catch(() => undefined),
+          new Promise<void>((res) => setTimeout(res, 650)),
+        ]);
+        if (primaryDone) throw new Error('Primary already succeeded');
+        const hit = await tryBatch(backups, 3500);
+        if (hit) return hit;
+        throw new Error('Backups failed');
+      })();
+      try {
+        return await Promise.any([primaryPromise, hedgedBackupPromise]);
+      } catch {
+        // Fall through to Phase 2
+      }
+    }
+  }
+
+  // Phase 2: Full Indian pool scan (skipping proxies currently on cooldown)
   const poolIps = await getIndianProxyList(false);
-  const rest = poolIps.filter((x) => !instantSet.has(x));
-  for (let i = 0; i < Math.min(rest.length, 72); i += 18) {
-    const hit = await tryBatch(rest.slice(i, i + 18), 5000);
+  const tried = new Set(candidates);
+  let rest = poolIps.filter((x) => !tried.has(x) && !isProxyOnCooldown(x, now));
+  if (rest.length === 0) {
+    deadProxyUntil.clear();
+    rest = poolIps.filter((x) => !tried.has(x));
+  }
+  for (let i = 0; i < Math.min(rest.length, 72); i += 24) {
+    const hit = await tryBatch(rest.slice(i, i + 24), 3500);
     if (hit) return hit;
   }
   return null;

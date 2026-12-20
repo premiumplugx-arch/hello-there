@@ -399,20 +399,20 @@ export function JioTVMBLive({
         streaming: {
           lowLatencyMode: false,
           autoLowLatencyMode: false,
-          bufferingGoal: 8,
-          rebufferingGoal: 1.5,
-          bufferBehind: 10,
+          bufferingGoal: 12,
+          rebufferingGoal: 2,
+          bufferBehind: 12,
           jumpLargeGaps: true,
           smallGapLimit: 0.5,
           stallEnabled: true,
           stallThreshold: 5,
           stallSkip: 0.1,
           retryParameters: {
-            timeout: 20000,
-            maxAttempts: 4,
-            baseDelay: 500,
-            backoffFactor: 2,
-            fuzzFactor: 0.4,
+            timeout: 12000,
+            maxAttempts: 5,
+            baseDelay: 250,
+            backoffFactor: 1.5,
+            fuzzFactor: 0.3,
           },
         },
         manifest: {
@@ -423,8 +423,10 @@ export function JioTVMBLive({
         },
         abr: {
           enabled: true,
-          defaultBandwidthEstimate: 1500000,
-          switchInterval: 8,
+          defaultBandwidthEstimate: 900000,
+          switchInterval: 6,
+          bandwidthDowngradeTarget: 0.9,
+          bandwidthUpgradeTarget: 0.75,
         },
       };
       if (Object.keys(clearKeys).length > 0) {

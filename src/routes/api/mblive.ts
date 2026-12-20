@@ -43,6 +43,64 @@ function findChannel(list: NormalizedChannel[], id: string): NormalizedChannel |
   return list.find((c) => c.id === id);
 }
 
+function getEdgeCache(): Cache | undefined {
+  return (globalThis as { caches?: { default?: Cache } }).caches?.default;
+}
+
+async function serveDashSegment(
+  seg: string,
+  hdrs: Record<string, string>,
+  relay: string,
+  via: string,
+): Promise<Response> {
+  const isInit = !/-\d+\.(?:dash|m4s|mp4)(?:\?|$)/i.test(seg);
+  const ttlSec = isInit ? 300 : 45;
+  const cache = !relay ? getEdgeCache() : undefined;
+  const cacheReq = cache ? new Request(`https://cache.plugx.internal/dash_seg?seg=${encodeURIComponent(seg)}`) : null;
+
+  if (cache && cacheReq) {
+    try {
+      const hit = await cache.match(cacheReq);
+      if (hit) {
+        const outHdrs = new Headers(hit.headers);
+        outHdrs.set('Access-Control-Allow-Origin', '*');
+        outHdrs.set('X-Edge-Cache', 'HIT');
+        return new Response(hit.body, { status: hit.status, headers: outHdrs });
+      }
+    } catch {
+      /* ignore cache match errors */
+    }
+  }
+
+  const up = await fetchWithOptionalRelay(seg, hdrs, relay, via);
+  const viaHdr = up.headers.get('X-Proxy-Via');
+  const extraVia: Record<string, string> = viaHdr ? { 'X-Proxy-Via': viaHdr } : {};
+  if (!up.ok) return new Response(`DASH seg ${up.status}`, { status: up.status, headers: corsHeaders(extraVia) });
+
+  const buf = await up.arrayBuffer();
+  const contentType = up.headers.get('content-type') || 'video/mp4';
+  const respHeaders = corsHeaders({
+    'Content-Type': contentType,
+    'Cache-Control': `public, max-age=${ttlSec}`,
+    'X-Edge-Cache': 'MISS',
+    ...extraVia,
+  });
+
+  if (cache && cacheReq && buf.byteLength > 0 && buf.byteLength < 8 * 1024 * 1024) {
+    const toStore = new Response(buf, {
+      status: 200,
+      headers: {
+        'Content-Type': contentType,
+        'Cache-Control': `public, max-age=${ttlSec}`,
+        ...extraVia,
+      },
+    });
+    void cache.put(cacheReq, toStore).catch(() => {});
+  }
+
+  return new Response(buf, { status: 200, headers: respHeaders });
+}
+
 export const Route = createFileRoute('/api/mblive')({
   server: {
     handlers: {
@@ -86,17 +144,7 @@ export const Route = createFileRoute('/api/mblive')({
             'User-Agent': 'Premium Plugx',
             Cookie: segParamCk,
           };
-          const up = await fetchWithOptionalRelay(seg, segHdrs, relay, via);
-          const viaHdr = up.headers.get('X-Proxy-Via');
-          const extraVia: Record<string, string> = viaHdr ? { 'X-Proxy-Via': viaHdr } : {};
-          if (!up.ok) return new Response(`DASH seg ${up.status}`, { status: up.status, headers: corsHeaders(extraVia) });
-          return new Response(up.body, {
-            headers: corsHeaders({
-              'Content-Type': up.headers.get('content-type') || 'video/mp4',
-              'Cache-Control': 'no-store',
-              ...extraVia,
-            }),
-          });
+          return serveDashSegment(seg, segHdrs, relay, via);
         }
 
         // Zero-catalog fast path for `seg` when cookie/key are carried directly in the URL
@@ -436,13 +484,44 @@ export const Route = createFileRoute('/api/mblive')({
         }
 
         if (action === 'mpd' && ch) {
+          const cache = !relay && !refresh ? getEdgeCache() : undefined;
+          const mpdCacheReq = cache
+            ? new Request(`https://cache.plugx.internal/mpd?id=${encodeURIComponent(ch.id)}&via=${encodeURIComponent(via)}`)
+            : null;
+          if (cache && mpdCacheReq) {
+            try {
+              const hit = await cache.match(mpdCacheReq);
+              if (hit) {
+                const h = new Headers(hit.headers);
+                h.set('Access-Control-Allow-Origin', '*');
+                h.set('X-Edge-Cache', 'HIT');
+                return new Response(hit.body, { status: hit.status, headers: h });
+              }
+            } catch {
+              /* ignore */
+            }
+          }
+
           const up = await fetchWithOptionalRelay(ch.url, hdrs, relay, via);
           const viaHdr = up.headers.get('X-Proxy-Via');
           const extraVia: Record<string, string> = viaHdr ? { 'X-Proxy-Via': viaHdr } : {};
           const effVia = via !== 'auto' ? via : viaHdr || via;
           if (!up.ok) return new Response(`MPD ${up.status}`, { status: up.status, headers: corsHeaders(extraVia) });
-          const xml = await up.text();
-          return new Response(rewriteMpdForProxy(xml, ch.url, apiBase, ch.id, effVia, ch.cookie), {
+          const rewritten = rewriteMpdForProxy(await up.text(), ch.url, apiBase, ch.id, effVia, ch.cookie);
+
+          if (cache && mpdCacheReq) {
+            void cache
+              .put(
+                mpdCacheReq,
+                new Response(rewritten, {
+                  status: 200,
+                  headers: { 'Content-Type': 'application/dash+xml; charset=utf-8', 'Cache-Control': 'public, max-age=1', ...extraVia },
+                }),
+              )
+              .catch(() => {});
+          }
+
+          return new Response(rewritten, {
             headers: corsHeaders({ 'Content-Type': 'application/dash+xml; charset=utf-8', 'Cache-Control': 'no-store', ...extraVia }),
           });
         }
@@ -450,17 +529,7 @@ export const Route = createFileRoute('/api/mblive')({
         if (action === 'dash_seg' && ch) {
           const seg = getParam(reqUrl, 'seg');
           if (!seg) return new Response('Missing seg', { status: 400, headers: corsHeaders() });
-          const up = await fetchWithOptionalRelay(seg, hdrs, relay, via);
-          const viaHdr = up.headers.get('X-Proxy-Via');
-          const extraVia: Record<string, string> = viaHdr ? { 'X-Proxy-Via': viaHdr } : {};
-          if (!up.ok) return new Response(`DASH seg ${up.status}`, { status: up.status, headers: corsHeaders(extraVia) });
-          return new Response(up.body, {
-            headers: corsHeaders({
-              'Content-Type': up.headers.get('content-type') || 'video/mp4',
-              'Cache-Control': 'no-store',
-              ...extraVia,
-            }),
-          });
+          return serveDashSegment(seg, hdrs, relay, via);
         }
 
         if (action === 'proxy_url') {
