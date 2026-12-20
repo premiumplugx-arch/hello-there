@@ -54,6 +54,8 @@ interface MBLiveCatalogResponse {
   channels: JioMBChannel[];
 }
 
+const SHAKA_CDN_URL = 'https://cdnjs.cloudflare.com/ajax/libs/shaka-player/4.16.3/shaka-player.compiled.js';
+
 interface ShakaPlayerInstance {
   attach: (video: HTMLVideoElement) => Promise<void>;
   configure: (config: Record<string, unknown>) => void;
@@ -64,7 +66,8 @@ interface ShakaPlayerInstance {
 }
 
 interface ShakaNamespace {
-  Player: new () => ShakaPlayerInstance;
+  Player: (new () => ShakaPlayerInstance) & { isBrowserSupported?: () => boolean };
+  polyfill?: { installAll?: () => void };
 }
 
 declare global {
@@ -177,6 +180,7 @@ export function JioTVMBLive({
   const playerStageRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const shakaRef = useRef<ShakaPlayerInstance | null>(null);
+  const stallTimerRef = useRef<number | null>(null);
   const playNonceRef = useRef<number>(0);
 
   const activeBase = useMemo(() => {
@@ -225,14 +229,23 @@ export function JioTVMBLive({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeBase, cdnFilter]);
 
-  const cleanupPlayers = () => {
+  useEffect(() => {
+    void loadScriptOnce(SHAKA_CDN_URL, 'shaka').catch(() => {});
+  }, []);
+
+  const cleanupPlayers = async () => {
+    if (stallTimerRef.current !== null) {
+      window.clearInterval(stallTimerRef.current);
+      stallTimerRef.current = null;
+    }
     if (shakaRef.current) {
+      const p = shakaRef.current;
+      shakaRef.current = null;
       try {
-        void shakaRef.current.destroy();
+        await p.destroy();
       } catch {
         /* ignore */
       }
-      shakaRef.current = null;
     }
     if (videoRef.current) {
       videoRef.current.removeAttribute('src');
@@ -240,7 +253,7 @@ export function JioTVMBLive({
     }
   };
 
-  useEffect(() => () => cleanupPlayers(), []);
+  useEffect(() => () => { void cleanupPlayers(); }, []);
 
   useEffect(() => {
     try {
@@ -317,8 +330,9 @@ export function JioTVMBLive({
     const idEnc = encodeURIComponent(ch.id);
     const ckParam = ch.cookie ? encodeURIComponent(ch.cookie) : '';
     const uaParam = encodeURIComponent('Premium Plugx');
+    const isDirectHls = ch.manifest === 'hls' || ch.url.toLowerCase().includes('.m3u8');
     return {
-      dashProxy: `${activeBase}?${actionParam}=mpd&id=${idEnc}${viaQ}${relayQ}`,
+      dashProxy: `${activeBase}?${actionParam}=${isDirectHls ? 'hls' : 'mpd'}&id=${idEnc}${viaQ}${relayQ}`,
       kodi: `${ch.url}?|${ckParam ? `Cookie=${ckParam}&` : ''}User-Agent=${uaParam}${
         ch.clearkey ? `&drmScheme=clearkey&drmLicense=${ch.clearkey}` : ''
       }`,
@@ -330,22 +344,39 @@ export function JioTVMBLive({
     };
   };
 
-  const startPlayback = async (ch: JioMBChannel) => {
+  const startPlayback = async (ch: JioMBChannel, attempt = 0) => {
     const nonce = ++playNonceRef.current;
-    cleanupPlayers();
-    const video = videoRef.current;
-    if (!video) return;
+    await cleanupPlayers();
+    if (playNonceRef.current !== nonce || !videoRef.current) return;
 
     const urls = buildChannelUrls(ch);
-    setPlayerStatus(`Loading DASH ClearKey (${ch.name})...`);
+    setPlayerStatus(
+      attempt > 0
+        ? `Reconnecting DASH ClearKey (${ch.name}, ${attempt}/2)...`
+        : `Loading DASH ClearKey (${ch.name})...`,
+    );
+
     try {
-      const shaka = await loadScriptOnce(
-        'https://cdnjs.cloudflare.com/ajax/libs/shaka-player/4.11.2/shaka-player.compiled.js',
-        'shaka',
-      );
+      const shaka = await loadScriptOnce(SHAKA_CDN_URL, 'shaka');
       if (playNonceRef.current !== nonce || !videoRef.current) return;
+
+      shaka.polyfill?.installAll?.();
+      if (shaka.Player.isBrowserSupported && !shaka.Player.isBrowserSupported()) {
+        setPlayerStatus('Browser does not support MSE/DASH playback');
+        return;
+      }
+
+      const video = videoRef.current;
       const player = new shaka.Player();
-      await player.attach(videoRef.current);
+      await player.attach(video);
+      if (playNonceRef.current !== nonce) {
+        try {
+          await player.destroy();
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
       shakaRef.current = player;
 
       player.addEventListener('error', (event) => {
@@ -354,32 +385,116 @@ export function JioTVMBLive({
         setPlayerStatus(`DASH Error [${err?.code ?? 'ERR'}]: ${err?.message || 'Stream error'}`);
       });
 
+      const clearKeys: Record<string, string> = {};
       if (ch.clearkey) {
-        const clearKeys: Record<string, string> = {};
         ch.clearkey.split(',').forEach((pair) => {
           const [rawK, rawV] = pair.split(':');
           const k = (rawK ?? '').replace(/[^0-9a-f]/gi, '').toLowerCase();
           const v = (rawV ?? '').replace(/[^0-9a-f]/gi, '').toLowerCase();
           if (k.length === 32 && v.length === 32) clearKeys[k] = v;
         });
-        if (Object.keys(clearKeys).length > 0) {
-          player.configure({ drm: { clearKeys } });
-        }
       }
 
+      const shakaCfg: Record<string, unknown> = {
+        streaming: {
+          lowLatencyMode: false,
+          autoLowLatencyMode: false,
+          bufferingGoal: 8,
+          rebufferingGoal: 1.5,
+          bufferBehind: 10,
+          jumpLargeGaps: true,
+          smallGapLimit: 0.5,
+          stallEnabled: true,
+          stallThreshold: 5,
+          stallSkip: 0.1,
+          retryParameters: {
+            timeout: 20000,
+            maxAttempts: 4,
+            baseDelay: 500,
+            backoffFactor: 2,
+            fuzzFactor: 0.4,
+          },
+        },
+        manifest: {
+          dash: {
+            ignoreMinBufferTime: true,
+            autoCorrectDrift: true,
+          },
+        },
+        abr: {
+          enabled: true,
+          defaultBandwidthEstimate: 1500000,
+          switchInterval: 8,
+        },
+      };
+      if (Object.keys(clearKeys).length > 0) {
+        shakaCfg['drm'] = {
+          clearKeys,
+          preferredKeySystems: ['org.w3.clearkey'],
+        };
+      }
+      player.configure(shakaCfg);
+
       await player.load(urls.dashProxy);
-      if (playNonceRef.current !== nonce) return;
+      if (playNonceRef.current !== nonce || !videoRef.current) return;
+
+      try {
+        const rng = player.seekRange();
+        if (rng?.end && Number.isFinite(rng.end) && rng.end > rng.start) {
+          const target = Math.max(rng.start, rng.end - 3);
+          if (videoRef.current.currentTime < rng.start || videoRef.current.currentTime > rng.end - 0.5) {
+            videoRef.current.currentTime = target;
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+
       setPlayerStatus(`DASH ClearKey Live • ${ch.name}`);
-      videoRef.current?.play().catch(() => {
+      videoRef.current.play().catch(() => {
         if (!videoRef.current) return;
         videoRef.current.muted = true;
         videoRef.current.play().catch(() => {});
       });
+
+      let lastPos = -1;
+      let stallTicks = 0;
+      stallTimerRef.current = window.setInterval(() => {
+        if (playNonceRef.current !== nonce || !shakaRef.current || !videoRef.current) return;
+        const v = videoRef.current;
+        if (v.paused || v.ended) return;
+        const pos = v.currentTime;
+        if (v.readyState < 3 || Math.abs(pos - lastPos) < 0.05) {
+          stallTicks += 1;
+          if (stallTicks >= 4) {
+            stallTicks = 0;
+            try {
+              const rng = shakaRef.current.seekRange();
+              if (rng?.end && Number.isFinite(rng.end)) {
+                v.currentTime = Math.max(rng.start, rng.end - 2.5);
+                void v.play().catch(() => {});
+              }
+            } catch {
+              /* ignore */
+            }
+          }
+        } else {
+          stallTicks = 0;
+        }
+        lastPos = pos;
+      }, 1000);
     } catch (err: unknown) {
-      if (playNonceRef.current === nonce) {
-        const e = err as { message?: string; code?: string | number } | null;
-        setPlayerStatus(`DASH Error: ${e?.message || e?.code || 'Playback failed'}`);
+      if (playNonceRef.current !== nonce) return;
+      if (attempt < 2) {
+        window.setTimeout(() => {
+          if (playNonceRef.current === nonce) {
+            void startPlayback(ch, attempt + 1);
+          }
+        }, 900);
+        return;
       }
+      const e = err as { message?: string; code?: string | number } | null;
+      setPlayerStatus(`DASH Error: ${e?.message || e?.code || 'Playback failed'}`);
     }
   };
 

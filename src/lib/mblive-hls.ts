@@ -246,9 +246,11 @@ export function rewriteMpdForProxy(
   apiBase: string,
   chId: string,
   via: string,
+  cookie = '',
 ): string {
   const pBaseM = /<Period\b[^>]*>[\s\S]*?<BaseURL\b[^>]*>([^<]+)<\/BaseURL>/i.exec(xmlStr);
   const baseUrl = pBaseM?.[1] ? resolveDashUrl(mpdUrl, pBaseM[1]) : mpdUrl;
+  const ckQ = cookie ? `&amp;ck=${encodeURIComponent(cookie)}` : '';
 
   let out = xmlStr.replace(/<BaseURL\b[^>]*>[\s\S]*?<\/BaseURL>/gi, '');
   out = out.replace(/(initialization|media)\s*=\s*"([^"]+)"/gi, (_, attr: string, rawTpl: string) => {
@@ -259,7 +261,7 @@ export function rewriteMpdForProxy(
       .replace(/%24Number%24/g, '$Number$')
       .replace(/%24Bandwidth%24/g, '$Bandwidth$')
       .replace(/%24(Number%250\d+d)%24/g, (_m, inner: string) => `$${inner.replace(/%25/g, '%')}$`);
-    const url = `${apiBase}?action=dash_seg&amp;id=${encodeURIComponent(chId)}&amp;via=${encodeURIComponent(via)}&amp;seg=${enc}`;
+    const url = `${apiBase}?action=dash_seg&amp;id=${encodeURIComponent(chId)}&amp;via=${encodeURIComponent(via)}${ckQ}&amp;seg=${enc}`;
     return `${attr}="${url}"`;
   });
   return out;

@@ -78,6 +78,27 @@ export const Route = createFileRoute('/api/mblive')({
         const segParamCk = getParam(reqUrl, 'ck');
         const segParamKey = getParam(reqUrl, 'k');
 
+        // Zero-catalog fast path for `dash_seg` when cookie is carried inline in URL
+        if (action === 'dash_seg' && segParamCk !== '') {
+          const seg = getParam(reqUrl, 'seg');
+          if (!seg) return new Response('Missing seg', { status: 400, headers: corsHeaders() });
+          const segHdrs: Record<string, string> = {
+            'User-Agent': 'Premium Plugx',
+            Cookie: segParamCk,
+          };
+          const up = await fetchWithOptionalRelay(seg, segHdrs, relay, via);
+          const viaHdr = up.headers.get('X-Proxy-Via');
+          const extraVia: Record<string, string> = viaHdr ? { 'X-Proxy-Via': viaHdr } : {};
+          if (!up.ok) return new Response(`DASH seg ${up.status}`, { status: up.status, headers: corsHeaders(extraVia) });
+          return new Response(up.body, {
+            headers: corsHeaders({
+              'Content-Type': up.headers.get('content-type') || 'video/mp4',
+              'Cache-Control': 'no-store',
+              ...extraVia,
+            }),
+          });
+        }
+
         // Zero-catalog fast path for `seg` when cookie/key are carried directly in the URL
         if (action === 'seg' && segParamCk !== '') {
           const u = getParam(reqUrl, 'u');
@@ -416,10 +437,13 @@ export const Route = createFileRoute('/api/mblive')({
 
         if (action === 'mpd' && ch) {
           const up = await fetchWithOptionalRelay(ch.url, hdrs, relay, via);
-          if (!up.ok) return new Response(`MPD ${up.status}`, { status: up.status, headers: corsHeaders() });
+          const viaHdr = up.headers.get('X-Proxy-Via');
+          const extraVia: Record<string, string> = viaHdr ? { 'X-Proxy-Via': viaHdr } : {};
+          const effVia = via !== 'auto' ? via : viaHdr || via;
+          if (!up.ok) return new Response(`MPD ${up.status}`, { status: up.status, headers: corsHeaders(extraVia) });
           const xml = await up.text();
-          return new Response(rewriteMpdForProxy(xml, ch.url, apiBase, ch.id, via), {
-            headers: corsHeaders({ 'Content-Type': 'application/dash+xml; charset=utf-8', 'Cache-Control': 'no-store' }),
+          return new Response(rewriteMpdForProxy(xml, ch.url, apiBase, ch.id, effVia, ch.cookie), {
+            headers: corsHeaders({ 'Content-Type': 'application/dash+xml; charset=utf-8', 'Cache-Control': 'no-store', ...extraVia }),
           });
         }
 
@@ -427,11 +451,14 @@ export const Route = createFileRoute('/api/mblive')({
           const seg = getParam(reqUrl, 'seg');
           if (!seg) return new Response('Missing seg', { status: 400, headers: corsHeaders() });
           const up = await fetchWithOptionalRelay(seg, hdrs, relay, via);
-          if (!up.ok) return new Response(`DASH seg ${up.status}`, { status: up.status, headers: corsHeaders() });
+          const viaHdr = up.headers.get('X-Proxy-Via');
+          const extraVia: Record<string, string> = viaHdr ? { 'X-Proxy-Via': viaHdr } : {};
+          if (!up.ok) return new Response(`DASH seg ${up.status}`, { status: up.status, headers: corsHeaders(extraVia) });
           return new Response(up.body, {
             headers: corsHeaders({
               'Content-Type': up.headers.get('content-type') || 'video/mp4',
               'Cache-Control': 'no-store',
+              ...extraVia,
             }),
           });
         }
