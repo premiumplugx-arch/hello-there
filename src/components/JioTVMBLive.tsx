@@ -190,9 +190,7 @@ export function JioTVMBLive({
       return 'worldwide';
     }
   });
-  const [cdnFilter, setCdnFilter] = useState<'mblive' | 'direct' | 'all'>(() =>
-    streamSystem === 'indian' ? 'direct' : 'mblive',
-  );
+  const [cdnFilter, setCdnFilter] = useState<'mblive' | 'direct' | 'all'>('all');
   const [selectedGroup, setSelectedGroup] = useState<string>('ALL');
   const [search, setSearch] = useState<string>('');
   const [hdOnly, setHdOnly] = useState<boolean>(false);
@@ -698,13 +696,7 @@ export function JioTVMBLive({
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-xs">
             <button
-              onClick={() => {
-                setStreamSystem('worldwide');
-                if (cdnFilter === 'direct') {
-                  setCdnFilter('mblive');
-                  setSelectedGroup('ALL');
-                }
-              }}
+              onClick={() => setStreamSystem('worldwide')}
               title="Worldwide mode: routes via Indian proxy pool + edge cache"
               className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-semibold transition ${
                 streamSystem === 'worldwide'
@@ -715,13 +707,7 @@ export function JioTVMBLive({
               <Globe className="h-3.5 w-3.5" /> Worldwide ({proxyPoolCount})
             </button>
             <button
-              onClick={() => {
-                setStreamSystem('indian');
-                if (cdnFilter === 'mblive') {
-                  setCdnFilter('direct');
-                  setSelectedGroup('ALL');
-                }
-              }}
+              onClick={() => setStreamSystem('indian')}
               title="Indian Stream mode: direct playback without proxy (auto-falls back on 450)"
               className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-semibold transition ${
                 streamSystem === 'indian'
@@ -1066,7 +1052,7 @@ export function JioTVMBLive({
 
       {/* Grid */}
       <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
-        {filteredChannels.slice(0, 300).map((ch) => {
+        {filteredChannels.map((ch) => {
           const isFav = favorites.includes(ch.id);
           return (
             <div
