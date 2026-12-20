@@ -65,6 +65,16 @@ const DIRECT_CORS_HOSTS = new Set([
   'live-dangal2.akamaized.net',
 ]);
 
+const DIRECT_LOVABLE_HOSTS = new Set(['jiotvbpkmob.cdn.jio.com']);
+
+function urlHostname(uri: string): string {
+  try {
+    return new URL(uri).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
 function supportsDirectCors(uri: string): boolean {
   try {
     const u = new URL(uri);
@@ -72,6 +82,11 @@ function supportsDirectCors(uri: string): boolean {
   } catch {
     return false;
   }
+}
+
+function isDirectCapable(uri: string): boolean {
+  const h = urlHostname(uri);
+  return supportsDirectCors(uri) || DIRECT_LOVABLE_HOSTS.has(h);
 }
 
 type StreamSystem = 'worldwide' | 'indian';
@@ -82,7 +97,10 @@ interface ShakaPlayerInstance {
   load: (uri: string) => Promise<void>;
   destroy: () => Promise<void> | void;
   seekRange: () => { start: number; end: number };
-  addEventListener: (event: string, listener: (ev: { detail?: { code?: number; message?: string } }) => void) => void;
+  getNetworkingEngine?: () => {
+    registerRequestFilter: (fn: (type: unknown, request: { uris: string[] }) => void) => void;
+  } | null;
+  addEventListener: (event: string, listener: (ev: { detail?: { code?: number; message?: string; data?: unknown[] } }) => void) => void;
 }
 
 interface ShakaNamespace {
@@ -164,11 +182,6 @@ export function JioTVMBLive({
   const [stats, setStats] = useState({ count: 0, mblive: 0, total: 0, cookieExp: '--' });
   const [proxyPoolCount, setProxyPoolCount] = useState<number>(0);
 
-  const [cdnFilter, setCdnFilter] = useState<'mblive' | 'all'>('mblive');
-  const [selectedGroup, setSelectedGroup] = useState<string>('ALL');
-  const [search, setSearch] = useState<string>('');
-  const [hdOnly, setHdOnly] = useState<boolean>(false);
-  const [favOnly, setFavOnly] = useState<boolean>(false);
   const [streamSystem, setStreamSystem] = useState<StreamSystem>(() => {
     try {
       const saved = localStorage.getItem('jmb_stream_system');
@@ -177,6 +190,13 @@ export function JioTVMBLive({
       return 'worldwide';
     }
   });
+  const [cdnFilter, setCdnFilter] = useState<'mblive' | 'direct' | 'all'>(() =>
+    streamSystem === 'indian' ? 'direct' : 'mblive',
+  );
+  const [selectedGroup, setSelectedGroup] = useState<string>('ALL');
+  const [search, setSearch] = useState<string>('');
+  const [hdOnly, setHdOnly] = useState<boolean>(false);
+  const [favOnly, setFavOnly] = useState<boolean>(false);
   const viaMode = streamSystem === 'worldwide' ? 'indian' : 'direct';
   const [m3uMode, setM3uMode] = useState<'dash' | 'proxy_dash'>('dash');
   const [stretchMode, setStretchMode] = useState<StretchMode>(() => {
@@ -218,13 +238,15 @@ export function JioTVMBLive({
 
   const actionParam = backendMode === 'php' ? 'api' : 'action';
 
+  const apiCdnParam = cdnFilter === 'direct' ? 'all' : cdnFilter;
+
   const fetchFeed = async (forceRefresh = false) => {
     setLoading(true);
     setError('');
     try {
       const qs = new URLSearchParams({
         [actionParam]: 'channels',
-        cdn: cdnFilter,
+        cdn: apiCdnParam,
         via: viaMode,
         ...(forceRefresh ? { refresh: '1' } : {}),
       });
@@ -255,7 +277,7 @@ export function JioTVMBLive({
   useEffect(() => {
     void fetchFeed(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeBase, cdnFilter]);
+  }, [activeBase, apiCdnParam]);
 
   useEffect(() => {
     void loadScriptOnce(SHAKA_CDN_URL, 'shaka').catch(() => {});
@@ -360,15 +382,20 @@ export function JioTVMBLive({
     }
   };
 
-  const buildChannelUrls = (ch: JioMBChannel) => {
+  const buildChannelUrls = (ch: JioMBChannel, forceProxyFallback = false) => {
+    const effectiveVia = forceProxyFallback ? 'indian' : viaMode;
     const relayQ = backendMode === 'edge' && relayUrl.trim() ? `&relay=${encodeURIComponent(relayUrl.trim())}` : '';
-    const viaQ = `&via=${encodeURIComponent(viaMode)}`;
+    const viaQ = `&via=${encodeURIComponent(effectiveVia)}`;
     const idEnc = encodeURIComponent(ch.id);
     const ckParam = ch.cookie ? encodeURIComponent(ch.cookie) : '';
     const uaParam = encodeURIComponent('Premium Plugx');
     const isDirectHls = ch.manifest === 'hls' || ch.url.toLowerCase().includes('.m3u8');
     const canBrowserDirect =
-      streamSystem === 'indian' && backendMode === 'edge' && !relayUrl.trim() && supportsDirectCors(ch.url);
+      !forceProxyFallback &&
+      streamSystem === 'indian' &&
+      backendMode === 'edge' &&
+      !relayUrl.trim() &&
+      supportsDirectCors(ch.url);
     const directUrl =
       ch.cookie && !ch.url.includes('__hdnea__')
         ? `${ch.url}${ch.url.includes('?') ? '&' : '?'}${ch.cookie}`
@@ -388,14 +415,15 @@ export function JioTVMBLive({
     };
   };
 
-  const startPlayback = async (ch: JioMBChannel, attempt = 0) => {
+  const startPlayback = async (ch: JioMBChannel, attempt = 0, forceProxyFallback = false) => {
     const nonce = ++playNonceRef.current;
     await cleanupPlayers();
     if (playNonceRef.current !== nonce || !videoRef.current) return;
 
-    const urls = buildChannelUrls(ch);
-    const modeTag =
-      streamSystem === 'indian'
+    const urls = buildChannelUrls(ch, forceProxyFallback);
+    const modeTag = forceProxyFallback
+      ? 'Auto Proxy (Direct 450)'
+      : streamSystem === 'indian'
         ? urls.isBrowserDirect
           ? 'Indian Direct (Browser)'
           : 'Indian Direct (No Proxy)'
@@ -429,12 +457,29 @@ export function JioTVMBLive({
       }
       shakaRef.current = player;
 
+      if (urls.isBrowserDirect && ch.cookie) {
+        const net = player.getNetworkingEngine?.();
+        const ckPair = ch.cookie.trim();
+        net?.registerRequestFilter((_type, request) => {
+          const uri = request.uris[0] ?? '';
+          if (!uri || !/^https?:\/\//i.test(uri)) return;
+          if (!uri.includes('__hdnea__=') && !uri.includes('hdnea=')) {
+            request.uris[0] = `${uri}${uri.includes('?') ? '&' : '?'}${ckPair}`;
+          }
+        });
+      }
+
       player.addEventListener('error', (event) => {
         if (playNonceRef.current !== nonce) return;
         const err = event?.detail;
         const msg = err?.message || 'Stream error';
-        if (streamSystem === 'indian' && (String(msg).includes('450') || err?.code === 1002)) {
-          setPlayerStatus('Direct/Indian IP got HTTP 450 from Jio CDN — switch to Worldwide (Proxy)');
+        const httpSt = Array.isArray(err?.data) ? Number(err.data[1]) : 0;
+        if (
+          streamSystem === 'indian' &&
+          !forceProxyFallback &&
+          (httpSt === 450 || String(msg).includes('450'))
+        ) {
+          void startPlayback(ch, 0, true);
           return;
         }
         setPlayerStatus(`DASH Error [${err?.code ?? 'ERR'}]: ${msg}`);
@@ -544,14 +589,18 @@ export function JioTVMBLive({
       if (playNonceRef.current !== nonce) return;
       const e = err as { message?: string; code?: string | number; data?: unknown[] } | null;
       const httpSt = Array.isArray(e?.data) ? Number(e.data[1]) : 0;
-      if (httpSt === 450 && streamSystem === 'indian') {
-        setPlayerStatus('Direct/Indian IP got HTTP 450 from Jio CDN — switch to Worldwide (Proxy)');
+      if (
+        streamSystem === 'indian' &&
+        !forceProxyFallback &&
+        (httpSt === 450 || String(e?.message || '').includes('450'))
+      ) {
+        void startPlayback(ch, 0, true);
         return;
       }
       if (attempt < 2) {
         window.setTimeout(() => {
           if (playNonceRef.current === nonce) {
-            void startPlayback(ch, attempt + 1);
+            void startPlayback(ch, attempt + 1, forceProxyFallback);
           }
         }, 900);
         return;
@@ -592,18 +641,23 @@ export function JioTVMBLive({
     const p = new URLSearchParams({
       [actionParam]: 'm3u8',
       mode: m3uMode,
-      cdn: cdnFilter,
+      cdn: apiCdnParam,
       ...(selectedGroup !== 'ALL' ? { group: selectedGroup } : {}),
       ...(hdOnly ? { hd: '1' } : {}),
       via: viaMode,
       ...(backendMode === 'edge' && relayUrl.trim() ? { relay: relayUrl.trim() } : {}),
     });
     return `${activeBase}?${p.toString()}`;
-  }, [activeBase, actionParam, m3uMode, cdnFilter, selectedGroup, hdOnly, viaMode, backendMode, relayUrl]);
+  }, [activeBase, actionParam, m3uMode, apiCdnParam, selectedGroup, hdOnly, viaMode, backendMode, relayUrl]);
+
+  const baseChannels = useMemo(
+    () => (cdnFilter === 'direct' ? channels.filter((c) => isDirectCapable(c.url)) : channels),
+    [channels, cdnFilter],
+  );
 
   const filteredChannels = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return channels.filter((c) => {
+    return baseChannels.filter((c) => {
       if (selectedGroup !== 'ALL' && c.group !== selectedGroup) return false;
       if (hdOnly && !c.is_hd) return false;
       if (favOnly && !favorites.includes(c.id)) return false;
@@ -612,9 +666,18 @@ export function JioTVMBLive({
       }
       return true;
     });
-  }, [channels, selectedGroup, hdOnly, favOnly, favorites, search]);
+  }, [baseChannels, selectedGroup, hdOnly, favOnly, favorites, search]);
 
-  const sortedGroups = useMemo(() => Object.entries(groups).sort((a, b) => b[1] - a[1]), [groups]);
+  const sortedGroups = useMemo(() => {
+    if (cdnFilter !== 'direct') {
+      return Object.entries(groups).sort((a, b) => b[1] - a[1]);
+    }
+    const counts: Record<string, number> = {};
+    for (const c of baseChannels) {
+      counts[c.group] = (counts[c.group] ?? 0) + 1;
+    }
+    return Object.entries(counts).sort((a, b) => b[1] - a[1]);
+  }, [cdnFilter, groups, baseChannels]);
 
   return (
     <div className="space-y-5">
@@ -635,7 +698,13 @@ export function JioTVMBLive({
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-xs">
             <button
-              onClick={() => setStreamSystem('worldwide')}
+              onClick={() => {
+                setStreamSystem('worldwide');
+                if (cdnFilter === 'direct') {
+                  setCdnFilter('mblive');
+                  setSelectedGroup('ALL');
+                }
+              }}
               title="Worldwide mode: routes via Indian proxy pool + edge cache"
               className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-semibold transition ${
                 streamSystem === 'worldwide'
@@ -646,8 +715,14 @@ export function JioTVMBLive({
               <Globe className="h-3.5 w-3.5" /> Worldwide ({proxyPoolCount})
             </button>
             <button
-              onClick={() => setStreamSystem('indian')}
-              title="Indian Stream mode: direct playback without proxy"
+              onClick={() => {
+                setStreamSystem('indian');
+                if (cdnFilter === 'mblive') {
+                  setCdnFilter('direct');
+                  setSelectedGroup('ALL');
+                }
+              }}
+              title="Indian Stream mode: direct playback without proxy (auto-falls back on 450)"
               className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-semibold transition ${
                 streamSystem === 'indian'
                   ? 'bg-emerald-600 text-white shadow-sm'
@@ -931,10 +1006,14 @@ export function JioTVMBLive({
 
         <select
           value={cdnFilter}
-          onChange={(e) => setCdnFilter(e.target.value as 'mblive' | 'all')}
+          onChange={(e) => {
+            setCdnFilter(e.target.value as 'mblive' | 'direct' | 'all');
+            setSelectedGroup('ALL');
+          }}
           className="rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-200"
         >
           <option value="mblive">jiotvmblive CDN ({stats.mblive})</option>
+          <option value="direct">Direct • No Proxy</option>
           <option value="all">All shoebpl.php ({stats.total})</option>
         </select>
 
@@ -970,7 +1049,7 @@ export function JioTVMBLive({
             selectedGroup === 'ALL' ? 'bg-sky-600 text-white' : 'border border-slate-800 bg-slate-900 text-slate-400'
           }`}
         >
-          All ({channels.length})
+          All ({baseChannels.length})
         </button>
         {sortedGroups.map(([grp, cnt]) => (
           <button
@@ -1010,6 +1089,9 @@ export function JioTVMBLive({
                   <span className="truncate">{ch.group}</span>
                   {ch.is_hd && <span className="rounded bg-blue-500/20 px-1.5 py-0.5 font-bold text-blue-300">HD</span>}
                   {ch.is_mblive && <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-bold text-emerald-300">MB</span>}
+                  {isDirectCapable(ch.url) && (
+                    <span className="rounded bg-teal-500/20 px-1.5 py-0.5 font-bold text-teal-300">DIRECT</span>
+                  )}
                 </div>
               </div>
               <button
